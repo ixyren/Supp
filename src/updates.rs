@@ -259,10 +259,10 @@ fn installation_for_path(exe: &Path) -> std::result::Result<Installation, Unsupp
         if lowered.contains("\\windowsapps\\") {
             return Err(Unsupported::SystemDirectory);
         }
-        return Ok(Installation {
+        Ok(Installation {
             executable: exe.to_path_buf(),
             kind: Kind::Portable,
-        });
+        })
     }
     #[cfg(not(windows))]
     {

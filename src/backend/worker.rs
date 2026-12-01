@@ -4530,7 +4530,7 @@ impl Worker {
                 {
                     self.emit_chat(&chat);
                 }
-                self.handle_group_membership_update(&chat, &update);
+                self.handle_group_membership_update(&chat, update);
                 self.request_group_info(&chat, true);
             }
             E::ArchiveUpdate(update) => {
@@ -13468,7 +13468,7 @@ fn live_location_newer(share: &Message, incoming: &Content) -> bool {
 
 /// A Lottie or audio sticker's media may live directly on `sticker_message` or
 /// nested inside a `FutureProofMessage`.
-fn unwrapped_base<'a>(mut base: &'a wa::Message) -> &'a wa::Message {
+fn unwrapped_base(mut base: &wa::Message) -> &wa::Message {
     while let Some(inner) = bot_replies::invoked(base) {
         base = inner;
     }
@@ -13498,12 +13498,10 @@ fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
 
 /// Extracts the audio clip embedded inside a WhatsApp audio sticker, if any.
 fn sticker_audio_of(base: &wa::Message) -> Option<&wa::message::AudioMessage> {
-    if let Some(audio) = sticker_of(base).and_then(|sticker| sticker.audio.as_ref()) {
-        #[allow(unreachable_patterns)]
-        match audio {
-            wa::message::sticker_message::Audio::AudioMessage(inner) => return Some(inner.as_ref()),
-            _ => {}
-        }
+    if let Some(wa::message::sticker_message::Audio::AudioMessage(inner)) =
+        sticker_of(base).and_then(|sticker| sticker.audio.as_ref())
+    {
+        return Some(inner.as_ref());
     }
     base.audio_sticker_message
         .as_option()?

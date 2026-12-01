@@ -348,7 +348,6 @@ impl Notifications {
                 wake,
                 cancelled,
             );
-            return;
         }
         #[cfg(not(target_os = "windows"))]
         {

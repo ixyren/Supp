@@ -68,7 +68,7 @@ const PROGRESS_BOTTOM_INSET: f32 = 10.0;
 const PROGRESS_SIDE_INSET: f32 = 14.0;
 const MAX_VISIBLE: usize = 3;
 
-const LEAVE_DURATION: Duration = Duration::from_millis(160);
+const LEAVE_DURATION: Duration = Duration::from_millis(200);
 const RESUME_MIN_REMAINING: Duration = Duration::from_millis(1500);
 const SHIMMER_DURATION_MS: u64 = 640;
 
@@ -137,7 +137,7 @@ pub struct PopupRequest {
 }
 
 enum Command {
-    Show(PopupRequest),
+    Show(Box<PopupRequest>),
     Close(u64),
     CloseAll,
 }
@@ -151,7 +151,7 @@ static MANAGER: OnceLock<Option<Manager>> = OnceLock::new();
 
 /// Shows a square Supp popup card anchored to the configured corner.
 pub fn show(req: PopupRequest) {
-    send_command(Command::Show(req));
+    send_command(Command::Show(Box::new(req)));
 }
 
 /// Dismisses a visible popup card by its registration id.
@@ -257,14 +257,38 @@ enum Phase {
     },
 }
 
+struct ToastFonts {
+    close: HFONT,
+    timer: HFONT,
+    brand: HFONT,
+    title: HFONT,
+    body: HFONT,
+}
+
+impl Drop for ToastFonts {
+    fn drop(&mut self) {
+        // SAFETY: All HFONT handles belong exclusively to this ToastState and are released once on destroy.
+        unsafe {
+            for font in [self.close, self.timer, self.brand, self.title, self.body] {
+                if !font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+            }
+        }
+    }
+}
+
 struct ToastState {
     id: u64,
-    title: String,
-    body: String,
-    app_icon_rgba: Vec<u8>,
+    title_utf16: Vec<u16>,
+    body_utf16: Vec<u16>,
+    app_icon_bgra: Vec<u8>,
+    app_icon_hover_bgra: Vec<u8>,
     app_icon_px: u32,
-    avatar_rgba: Vec<u8>,
+    avatar_bgra: Vec<u8>,
+    avatar_hover_bgra: Vec<u8>,
     avatar_px: u32,
+    fonts: ToastFonts,
     config: PopupConfig,
     target: NotificationTarget,
     opened: Arc<Mutex<Vec<NotificationTarget>>>,
@@ -274,8 +298,10 @@ struct ToastState {
     width_px: i32,
     height_px: i32,
     base_rect: RECT,
+    display_origin: (f32, f32),
     current_rect: RECT,
     created: Instant,
+    last_anim_tick: Instant,
     phase: Phase,
     hovered: bool,
     close_hovered: bool,
@@ -394,7 +420,7 @@ fn drain_commands() {
     });
     for cmd in cmds {
         match cmd {
-            Command::Show(req) => spawn_toast(req),
+            Command::Show(req) => spawn_toast(*req),
             Command::Close(id) => close_toast_by_id(id),
             Command::CloseAll => close_all_toasts(),
         }
@@ -622,6 +648,33 @@ pub(crate) fn compute_entry_frame(
     }
 }
 
+/// Computes animated geometry and alpha while leaving (`t` in `0.0..=1.0`).
+pub(crate) fn compute_exit_frame(
+    base: RECT,
+    corner: NotificationCorner,
+    dpi_scale: f32,
+    max_alpha: u8,
+    t: f32,
+) -> (RECT, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let eased = t * t * (3.0 - 2.0 * t);
+    let alpha = ((1.0 - eased) * f32::from(max_alpha)).round().clamp(0.0, 255.0) as u8;
+    let slide = (18.0 * dpi_scale * eased).round() as i32;
+    let dx = match corner {
+        NotificationCorner::BottomRight | NotificationCorner::TopRight => slide,
+        NotificationCorner::BottomLeft | NotificationCorner::TopLeft => -slide,
+    };
+    (
+        RECT {
+            left: base.left + dx,
+            top: base.top,
+            right: base.right + dx,
+            bottom: base.bottom,
+        },
+        alpha,
+    )
+}
+
 /// Remaining countdown fraction in `0.0..=1.0`.
 pub(crate) fn remaining_fraction(remaining: Duration, total: Duration) -> f32 {
     let total_secs = total.as_secs_f32();
@@ -714,16 +767,35 @@ fn spawn_toast(req: PopupRequest) {
     };
     let total_duration = Duration::from_secs(u64::from(total_secs));
 
+    let palette = config.palette;
+    let scale_s = |dp: f32| (dp * dpi_scale).round() as i32;
+
     let app_icon_px = (APP_ICON_SIZE * dpi_scale).round().max(14.0) as u32;
     let app_icon_rgba = cached_app_icon_rgba(app_icon_px);
+    let header_bg_normal = blend_color(palette.surface, palette.accent, 0.08);
+    let header_bg_hover = blend_color(palette.surface_hover, palette.accent, 0.08);
+    let app_icon_bgra = rgba_to_bgra_over_bg(app_icon_px, &app_icon_rgba, header_bg_normal);
+    let app_icon_hover_bgra = rgba_to_bgra_over_bg(app_icon_px, &app_icon_rgba, header_bg_hover);
 
     let avatar_px = (avatar_dip(config.size) * dpi_scale).round().max(24.0) as u32;
-    let avatar_rgba = rasterize_ringed_avatar(
-        req.picture.as_deref(),
-        &req.title,
-        avatar_px,
-        config.palette,
-    );
+    let avatar_rgba =
+        rasterize_ringed_avatar(req.picture.as_deref(), &req.title, avatar_px, palette);
+    let avatar_bgra = rgba_to_bgra_over_bg(avatar_px, &avatar_rgba, palette.surface);
+    let avatar_hover_bgra = rgba_to_bgra_over_bg(avatar_px, &avatar_rgba, palette.surface_hover);
+
+    // SAFETY: Creates reusable GDI fonts owned by `ToastState` on this popup thread.
+    let fonts = unsafe {
+        ToastFonts {
+            close: make_font(scale_s(14.0).max(11), FW_NORMAL.0 as i32),
+            timer: make_font(scale_s(11.0).max(10), FW_NORMAL.0 as i32),
+            brand: make_font(scale_s(12.5).max(11), FW_SEMIBOLD.0 as i32),
+            title: make_font(scale_s(14.5).max(12), FW_BOLD.0 as i32),
+            body: make_font(scale_s(12.5).max(11), FW_NORMAL.0 as i32),
+        }
+    };
+
+    let title_utf16: Vec<u16> = req.title.encode_utf16().collect();
+    let body_utf16: Vec<u16> = req.body.encode_utf16().collect();
 
     let start_frame = compute_entry_frame(
         base_rect,
@@ -748,12 +820,15 @@ fn spawn_toast(req: PopupRequest) {
 
     let state = Box::new(ToastState {
         id: req.id,
-        title: req.title,
-        body: req.body,
-        app_icon_rgba,
+        title_utf16,
+        body_utf16,
+        app_icon_bgra,
+        app_icon_hover_bgra,
         app_icon_px,
-        avatar_rgba,
+        avatar_bgra,
+        avatar_hover_bgra,
         avatar_px,
+        fonts,
         config,
         target: req.target,
         opened: req.opened,
@@ -763,8 +838,10 @@ fn spawn_toast(req: PopupRequest) {
         width_px,
         height_px,
         base_rect,
+        display_origin: (base_rect.left as f32, base_rect.top as f32),
         current_rect: start_frame.rect,
         created: now,
+        last_anim_tick: now,
         phase: Phase::Entering { started: now },
         hovered: false,
         close_hovered: false,
@@ -866,7 +943,6 @@ unsafe fn apply_round_region(hwnd: HWND, width_px: i32, height_px: i32, dpi_scal
 fn restack_toasts() {
     let work_area = primary_work_area();
     let handles: Vec<isize> = HOST.with(|host| host.borrow().toasts.clone());
-    let now = Instant::now();
     for (slot, raw_hwnd) in handles.into_iter().enumerate() {
         let hwnd = HWND(raw_hwnd as *mut c_void);
         // SAFETY: `hwnd` lives on this thread; `GWLP_USERDATA` is `ToastState`.
@@ -881,40 +957,19 @@ fn restack_toasts() {
                 state.config.corner,
                 state.config.size,
             );
-            if new_rect.left != state.base_rect.left || new_rect.top != state.base_rect.top {
-                state.base_rect = new_rect;
-                let frame = current_frame_rect(state, now);
-                state.current_rect = frame;
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    frame.left,
-                    frame.top,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
-                );
-            }
+            state.base_rect = new_rect;
         }
     }
 }
 
-fn current_frame_rect(state: &ToastState, now: Instant) -> RECT {
-    match state.phase {
-        Phase::Entering { started } => {
-            let dur = entrance_duration(state.config.effect).as_secs_f32();
-            let t = (now.saturating_duration_since(started).as_secs_f32() / dur).clamp(0.0, 1.0);
-            compute_entry_frame(
-                state.base_rect,
-                state.config.corner,
-                state.config.effect,
-                state.dpi_scale,
-                state.config.max_alpha(),
-                t,
-            )
-            .rect
-        }
-        Phase::Visible { .. } | Phase::Leaving { .. } => state.base_rect,
+fn current_anchor_rect(state: &ToastState) -> RECT {
+    let left = state.display_origin.0.round() as i32;
+    let top = state.display_origin.1.round() as i32;
+    RECT {
+        left,
+        top,
+        right: left + state.width_px,
+        bottom: top + state.height_px,
     }
 }
 
@@ -1122,6 +1177,27 @@ unsafe fn on_mouse_move(hwnd: HWND, state: &mut ToastState) {
 
 unsafe fn tick_toast(hwnd: HWND, state: &mut ToastState) {
     let now = Instant::now();
+    let frame_dt = now
+        .saturating_duration_since(state.last_anim_tick)
+        .as_secs_f32()
+        .clamp(0.0, 0.05);
+    state.last_anim_tick = now;
+
+    // Smoothly glide `display_origin` toward `base_rect` when stack slots change.
+    let target_x = state.base_rect.left as f32;
+    let target_y = state.base_rect.top as f32;
+    let dx = target_x - state.display_origin.0;
+    let dy = target_y - state.display_origin.1;
+    let restack_moving = dx.abs() > 0.5 || dy.abs() > 0.5;
+    if restack_moving {
+        let factor = 1.0 - (-16.0 * frame_dt).exp();
+        state.display_origin.0 += dx * factor;
+        state.display_origin.1 += dy * factor;
+    } else {
+        state.display_origin = (target_x, target_y);
+    }
+
+    let anchor_rect = current_anchor_rect(state);
     let max_alpha = state.config.max_alpha();
     let shimmer_active =
         now.saturating_duration_since(state.created).as_millis() <= u128::from(SHIMMER_DURATION_MS);
@@ -1131,7 +1207,7 @@ unsafe fn tick_toast(hwnd: HWND, state: &mut ToastState) {
             let dur = entrance_duration(state.config.effect).as_secs_f32();
             let t = (now.saturating_duration_since(started).as_secs_f32() / dur).clamp(0.0, 1.0);
             let frame = compute_entry_frame(
-                state.base_rect,
+                anchor_rect,
                 state.config.corner,
                 state.config.effect,
                 state.dpi_scale,
@@ -1175,8 +1251,8 @@ unsafe fn tick_toast(hwnd: HWND, state: &mut ToastState) {
             }
 
             if t >= 1.0 {
-                state.current_rect = state.base_rect;
-                // SAFETY: Snap cleanly onto base_rect and full max_alpha.
+                state.current_rect = anchor_rect;
+                // SAFETY: Snap cleanly onto anchor_rect and full max_alpha.
                 unsafe {
                     if state.current_alpha != max_alpha {
                         state.current_alpha = max_alpha;
@@ -1185,8 +1261,8 @@ unsafe fn tick_toast(hwnd: HWND, state: &mut ToastState) {
                     let _ = SetWindowPos(
                         hwnd,
                         None,
-                        state.base_rect.left,
-                        state.base_rect.top,
+                        anchor_rect.left,
+                        anchor_rect.top,
                         state.width_px,
                         state.height_px,
                         SWP_NOACTIVATE | SWP_NOZORDER,
@@ -1205,6 +1281,24 @@ unsafe fn tick_toast(hwnd: HWND, state: &mut ToastState) {
             ref mut remaining,
             ref mut last_tick,
         } => {
+            if anchor_rect.left != state.current_rect.left
+                || anchor_rect.top != state.current_rect.top
+            {
+                state.current_rect = anchor_rect;
+                // SAFETY: `hwnd` is a live window on this thread.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        anchor_rect.left,
+                        anchor_rect.top,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                    );
+                }
+            }
+            let prev_secs = remaining.as_secs_f32().ceil().max(0.0) as u32;
             let dt = now.saturating_duration_since(*last_tick);
             *last_tick = now;
             if !state.hovered {
@@ -1213,8 +1307,9 @@ unsafe fn tick_toast(hwnd: HWND, state: &mut ToastState) {
                     begin_leave(hwnd, state);
                     return;
                 }
-                if state.config.show_progress_bar || shimmer_active {
-                    // SAFETY: Keep countdown bar & entry shimmer animating smoothly.
+                let now_secs = remaining.as_secs_f32().ceil().max(0.0) as u32;
+                if state.config.show_progress_bar || shimmer_active || now_secs != prev_secs {
+                    // SAFETY: Keep countdown bar, second counter, & entry shimmer animating smoothly.
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -1229,12 +1324,27 @@ unsafe fn tick_toast(hwnd: HWND, state: &mut ToastState) {
         Phase::Leaving { started } => {
             let elapsed = now.saturating_duration_since(started);
             let t = (elapsed.as_secs_f32() / LEAVE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-            let alpha = ((1.0 - t) * f32::from(max_alpha)).round().clamp(0.0, 255.0) as u8;
+            let (rect, alpha) =
+                compute_exit_frame(anchor_rect, state.config.corner, state.dpi_scale, max_alpha, t);
+            let pos_changed =
+                rect.left != state.current_rect.left || rect.top != state.current_rect.top;
+            state.current_rect = rect;
             // SAFETY: `hwnd` is a live layered window on this thread.
             unsafe {
                 if alpha != state.current_alpha {
                     state.current_alpha = alpha;
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+                if pos_changed {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                    );
                 }
             }
             if t >= 1.0 {
@@ -1350,17 +1460,15 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
         FillRect(mem_dc, &divider_rc, divider_brush);
         let _ = DeleteObject(HGDIOBJ(divider_brush.0));
 
-        // Supp app icon inside header left.
+        // Supp app icon inside header left (pre-composited BGRA).
         let icon_x = s(12.0);
         let icon_y = ((header_h - state.app_icon_px as i32) / 2).max(2);
-        blit_rgba_over_bg(
-            mem_dc,
-            icon_x,
-            icon_y,
-            state.app_icon_px,
-            &state.app_icon_rgba,
-            header_bg,
-        );
+        let app_icon_bgra = if state.hovered {
+            &state.app_icon_hover_bgra
+        } else {
+            &state.app_icon_bgra
+        };
+        blit_bgra(mem_dc, icon_x, icon_y, state.app_icon_px, app_icon_bgra);
 
         let _ = SetBkMode(mem_dc, TRANSPARENT);
 
@@ -1383,8 +1491,7 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
             SelectObject(mem_dc, old_brush);
             let _ = DeleteObject(HGDIOBJ(hover_brush.0));
         }
-        let close_font = make_font(s(14.0).max(11), FW_NORMAL.0 as i32);
-        let old_font = SelectObject(mem_dc, HGDIOBJ(close_font.0));
+        let old_font = SelectObject(mem_dc, HGDIOBJ(state.fonts.close.0));
         let close_color = if state.close_hovered {
             palette.text
         } else {
@@ -1400,7 +1507,6 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
             DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
         );
         SelectObject(mem_dc, old_font);
-        let _ = DeleteObject(HGDIOBJ(close_font.0));
 
         // Header remaining time readout beside `×`.
         let (remaining, progress) = match state.phase {
@@ -1424,8 +1530,7 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
             bottom: header_h - 1,
         };
         if timer_rc.right > timer_rc.left {
-            let timer_font = make_font(s(11.0).max(10), FW_NORMAL.0 as i32);
-            let old_font = SelectObject(mem_dc, HGDIOBJ(timer_font.0));
+            let old_font = SelectObject(mem_dc, HGDIOBJ(state.fonts.timer.0));
             let _ = SetTextColor(mem_dc, colorref(palette.dim));
             let mut timer_utf16: Vec<u16> = timer_label.encode_utf16().collect();
             let mut trc = timer_rc;
@@ -1436,7 +1541,6 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
                 DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX,
             );
             SelectObject(mem_dc, old_font);
-            let _ = DeleteObject(HGDIOBJ(timer_font.0));
         }
 
         // "Supp" label beside icon in header.
@@ -1447,8 +1551,7 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
             bottom: header_h - 1,
         };
         if brand_rc.right > brand_rc.left {
-            let brand_font = make_font(s(12.5).max(11), FW_SEMIBOLD.0 as i32);
-            let old_font = SelectObject(mem_dc, HGDIOBJ(brand_font.0));
+            let old_font = SelectObject(mem_dc, HGDIOBJ(state.fonts.brand.0));
             let _ = SetTextColor(mem_dc, colorref(palette.text));
             let mut brand_utf16: Vec<u16> = "Supp".encode_utf16().collect();
             let mut brc = brand_rc;
@@ -1459,7 +1562,6 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             SelectObject(mem_dc, old_font);
-            let _ = DeleteObject(HGDIOBJ(brand_font.0));
         }
 
         // Square body: centered ringed avatar, sender/chat title, message body.
@@ -1473,21 +1575,18 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
         let avatar_x = ((w - state.avatar_px as i32) / 2).max(pad_x);
         let avatar_y = header_h + s(10.0);
         if avatar_y + (state.avatar_px as i32) < body_bottom_limit {
-            blit_rgba_over_bg(
-                mem_dc,
-                avatar_x,
-                avatar_y,
-                state.avatar_px,
-                &state.avatar_rgba,
-                bg_color,
-            );
+            let avatar_bgra = if state.hovered {
+                &state.avatar_hover_bgra
+            } else {
+                &state.avatar_bgra
+            };
+            blit_bgra(mem_dc, avatar_x, avatar_y, state.avatar_px, avatar_bgra);
         }
 
         let title_top = avatar_y + state.avatar_px as i32 + s(7.0);
         let title_h = s(20.0).max(16);
-        if w > pad_x * 2 && title_top < body_bottom_limit {
-            let title_font = make_font(s(14.5).max(12), FW_BOLD.0 as i32);
-            let old_font = SelectObject(mem_dc, HGDIOBJ(title_font.0));
+        if w > pad_x * 2 && title_top < body_bottom_limit && !state.title_utf16.is_empty() {
+            let old_font = SelectObject(mem_dc, HGDIOBJ(state.fonts.title.0));
             let _ = SetTextColor(mem_dc, colorref(palette.text));
             let mut title_rc = RECT {
                 left: pad_x,
@@ -1495,23 +1594,19 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
                 right: w - pad_x,
                 bottom: (title_top + title_h).min(body_bottom_limit),
             };
-            let mut title_utf16: Vec<u16> = state.title.encode_utf16().collect();
-            if !title_utf16.is_empty() {
-                DrawTextW(
-                    mem_dc,
-                    &mut title_utf16,
-                    &mut title_rc,
-                    DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-            }
+            let mut title_utf16 = state.title_utf16.clone();
+            DrawTextW(
+                mem_dc,
+                &mut title_utf16,
+                &mut title_rc,
+                DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
             SelectObject(mem_dc, old_font);
-            let _ = DeleteObject(HGDIOBJ(title_font.0));
         }
 
         let body_top = title_top + title_h + s(3.0);
-        if w > pad_x * 2 && body_top + 12 <= body_bottom_limit {
-            let body_font = make_font(s(12.5).max(11), FW_NORMAL.0 as i32);
-            let old_font = SelectObject(mem_dc, HGDIOBJ(body_font.0));
+        if w > pad_x * 2 && body_top + 12 <= body_bottom_limit && !state.body_utf16.is_empty() {
+            let old_font = SelectObject(mem_dc, HGDIOBJ(state.fonts.body.0));
             let _ = SetTextColor(mem_dc, colorref(palette.secondary));
             let mut body_rc = RECT {
                 left: pad_x,
@@ -1519,17 +1614,14 @@ unsafe fn paint_toast(hwnd: HWND, state: &ToastState) {
                 right: w - pad_x,
                 bottom: body_bottom_limit,
             };
-            let mut body_utf16: Vec<u16> = state.body.encode_utf16().collect();
-            if !body_utf16.is_empty() {
-                DrawTextW(
-                    mem_dc,
-                    &mut body_utf16,
-                    &mut body_rc,
-                    DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-            }
+            let mut body_utf16 = state.body_utf16.clone();
+            DrawTextW(
+                mem_dc,
+                &mut body_utf16,
+                &mut body_rc,
+                DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
             SelectObject(mem_dc, old_font);
-            let _ = DeleteObject(HGDIOBJ(body_font.0));
         }
 
         // Countdown progress bar ("barra de tiempo") at bottom of card.
@@ -1632,26 +1724,33 @@ unsafe fn make_font(height_px: i32, weight: i32) -> HFONT {
     }
 }
 
-unsafe fn blit_rgba_over_bg(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    x: i32,
-    y: i32,
-    size: u32,
-    rgba: &[u8],
-    bg: egui::Color32,
-) {
+fn rgba_to_bgra_over_bg(size: u32, rgba: &[u8], bg: egui::Color32) -> Vec<u8> {
     let expected = (size as usize) * (size as usize) * 4;
     if rgba.len() != expected || size == 0 {
-        return;
+        return Vec::new();
     }
     let mut bgra = Vec::with_capacity(expected);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let a = u16::from(px[3]);
         let inv = 255 - a;
         let r = ((u16::from(px[0]) * a + u16::from(bg.r()) * inv + 127) / 255) as u8;
         let g = ((u16::from(px[1]) * a + u16::from(bg.g()) * inv + 127) / 255) as u8;
         let b = ((u16::from(px[2]) * a + u16::from(bg.b()) * inv + 127) / 255) as u8;
         bgra.extend_from_slice(&[b, g, r, 255]);
+    }
+    bgra
+}
+
+unsafe fn blit_bgra(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    x: i32,
+    y: i32,
+    size: u32,
+    bgra: &[u8],
+) {
+    let expected = (size as usize) * (size as usize) * 4;
+    if bgra.len() != expected || size == 0 {
+        return;
     }
 
     let bmi = BITMAPINFO {
@@ -1911,5 +2010,33 @@ mod tests {
         assert_eq!(rgba[3], 0);
         let center_idx = (((size / 2) * size + (size / 2)) * 4 + 3) as usize;
         assert_eq!(rgba[center_idx], 255);
+    }
+
+    #[test]
+    fn exit_frame_slides_toward_corner_and_fades_out() {
+        let base = RECT {
+            left: 1632,
+            top: 784,
+            right: 1904,
+            bottom: 1016,
+        };
+        let (r0, a0) = compute_exit_frame(base, NotificationCorner::BottomRight, 1.0, 240, 0.0);
+        assert_eq!(a0, 240);
+        assert_eq!(r0.left, base.left);
+
+        let (r1, a1) = compute_exit_frame(base, NotificationCorner::BottomRight, 1.0, 240, 1.0);
+        assert_eq!(a1, 0);
+        assert!(r1.left > base.left);
+
+        let (l1, _) = compute_exit_frame(base, NotificationCorner::TopLeft, 1.0, 240, 1.0);
+        assert!(l1.left < base.left);
+    }
+
+    #[test]
+    fn rgba_precomposite_writes_expected_bgra_pixels() {
+        let bg = egui::Color32::from_rgb(10, 20, 30);
+        let rgba = [200, 100, 50, 0];
+        let bgra = rgba_to_bgra_over_bg(1, &rgba, bg);
+        assert_eq!(bgra, [30, 20, 10, 255]);
     }
 }

@@ -3102,20 +3102,21 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     let cursor_id = cursor.map(|index| conversation.messages[index].id.clone());
     let typing = app.typing_in(&chat.id);
     let mut avatars = HashMap::new();
-    let mut senders = HashSet::new();
+    let mut senders: HashSet<&str> = HashSet::new();
     if shows_sender_pictures(chat) {
         senders.extend(
             conversation
                 .messages
                 .iter()
                 .filter(|message| !message.from_me)
-                .map(|message| message.sender.clone()),
+                .map(|message| message.sender.as_str()),
         );
         // A typing participant may not have a visible message.
-        senders.extend(typing.iter().map(|(id, _, _)| id.clone()));
+        senders.extend(typing.iter().map(|(id, _, _)| id.as_str()));
     }
     // Reaction-only participants and our own picture appear in the popup in
     // direct chats too, where message-sender avatars are not drawn.
+    let me = app.me.as_deref();
     senders.extend(
         conversation
             .messages
@@ -3123,13 +3124,14 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             .flat_map(|message| &message.reactions)
             .map(|reaction| {
                 if reaction.from_me {
-                    app.me.clone().unwrap_or_else(|| reaction.sender.clone())
+                    me.unwrap_or(reaction.sender.as_str())
                 } else {
-                    reaction.sender.clone()
+                    reaction.sender.as_str()
                 }
             }),
     );
-    for sender in senders {
+    let unique_senders: Vec<String> = senders.into_iter().map(str::to_owned).collect();
+    for sender in unique_senders {
         let picture = app.avatar(&sender);
         avatars.insert(sender, picture);
     }
@@ -4470,16 +4472,26 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         // Scrolling up releases stick-to-bottom.
         app.scroll_to_bottom = false;
     }
-    // Show a return-to-bottom button while reading older messages.
-    if !at_bottom {
+    // Show a return-to-bottom button with smooth entrance/exit while reading older messages.
+    let fab_t = ui.ctx().animate_bool_with_time(
+        egui::Id::new(("scroll-bottom-fab", &chat.id)),
+        !at_bottom,
+        0.18,
+    );
+    let fab_ease = 1.0 - (1.0 - fab_t).powi(3);
+    if fab_ease > 0.01 {
         let rect = output.inner_rect;
-        let center = pos2(rect.right() - 34.0, rect.bottom() - 34.0);
+        let center = pos2(
+            rect.right() - 34.0,
+            rect.bottom() - 34.0 + (1.0 - fab_ease) * 14.0,
+        );
         let button = Rect::from_center_size(center, Vec2::splat(40.0));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(button)
                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
         );
+        child.multiply_opacity(fab_ease);
         let unread = app.chat(&chat.id).map_or(0, |chat| chat.unread);
         // It floats over the messages: a soft shadow lifts it off them.
         child.painter().add(
@@ -4487,7 +4499,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                 offset: [0, 3],
                 blur: 10,
                 spread: 0,
-                color: palette.lift_shadow(),
+                color: palette.lift_shadow().gamma_multiply(fab_ease),
             }
             .as_shape(button, CornerRadius::same(20)),
         );
@@ -4502,12 +4514,13 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             newest_label.as_ref(),
         )
         .clicked()
+            && !at_bottom
         {
             app.actions.push(Action::ScrollToBottom);
         }
         if unread > 0 {
             widgets::badge(
-                ui,
+                &child,
                 &palette,
                 pos2(center.x + 14.0, center.y - 16.0),
                 unread,

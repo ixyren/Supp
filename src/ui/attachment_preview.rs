@@ -345,10 +345,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 image.max_size(rect.size()).paint_at(ui, rect);
             }
         } else if matches!(item.item, Pending::Picture { .. }) {
-            ui.put(
-                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
-                egui::Spinner::new(),
-            );
+            let spinner_rect = Rect::from_center_size(rect.center(), Vec2::splat(24.0));
+            theme::paint_spinner(ui, spinner_rect, 24.0, palette.accent);
         } else {
             let mut body = ui.new_child(
                 egui::UiBuilder::new()

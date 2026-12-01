@@ -374,10 +374,20 @@ fn destination_button(
     });
     if ui.is_rect_visible(plate) {
         let hovered = response.hovered() || response.has_focus();
+        let hover_t = ui.ctx().animate_bool_with_time(
+            destination_id(destination).with("hover"),
+            hovered && !lit,
+            0.12,
+        );
         if lit {
             widgets::highlight_card(ui, palette, plate, palette.surface_active);
-        } else if hovered {
-            widgets::highlight_card(ui, palette, plate, palette.surface_hover);
+        } else if hover_t > 0.01 {
+            widgets::highlight_card(
+                ui,
+                palette,
+                plate,
+                palette.surface_hover.gamma_multiply(hover_t),
+            );
         }
         let tint = if lit || hovered {
             palette.text

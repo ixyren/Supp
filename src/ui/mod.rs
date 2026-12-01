@@ -683,7 +683,7 @@ pub fn toast_close_id(index: usize) -> egui::Id {
 
 fn account_switch_portal_mesh(
     screen: egui::Rect,
-    texture: egui::TextureId,
+    texture: Option<(egui::TextureId, egui::Color32)>,
     origin: egui::Pos2,
     hole: f32,
     feather: f32,
@@ -693,16 +693,24 @@ fn account_switch_portal_mesh(
     let radii = [hole, hole + feather, max_radius + feather * 2.5];
     let alphas = [0.0f32, 1.0, 1.0];
     let size = screen.size().max(egui::Vec2::splat(1.0));
-    let mut mesh = egui::Mesh::with_texture(texture);
+    let (texture_id, base_color) = match texture {
+        Some((id, tint)) => (id, tint),
+        None => (egui::TextureId::Managed(0), egui::Color32::WHITE),
+    };
+    let mut mesh = egui::Mesh::with_texture(texture_id);
     for (radius, alpha) in radii.into_iter().zip(alphas) {
-        let tint = egui::Color32::WHITE.gamma_multiply(alpha);
+        let tint = base_color.gamma_multiply(alpha);
         for segment in 0..SEGMENTS {
             let angle = segment as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
             let position = origin + egui::Vec2::angled(angle) * radius;
-            let uv = egui::pos2(
-                (position.x - screen.min.x) / size.x,
-                (position.y - screen.min.y) / size.y,
-            );
+            let uv = if texture.is_some() {
+                egui::pos2(
+                    (position.x - screen.min.x) / size.x,
+                    (position.y - screen.min.y) / size.y,
+                )
+            } else {
+                egui::Pos2::ZERO
+            };
             mesh.vertices.push(egui::epaint::Vertex {
                 pos: position,
                 uv,
@@ -724,87 +732,55 @@ fn account_switch_portal_mesh(
 }
 
 fn account_switch_transition(app: &mut App, ctx: &egui::Context) {
-    use crate::app::{AccountSwitchShot, AccountSwitchTransition};
-    const DURATION_SECS: f32 = 0.48;
-    const CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(90);
-    const FEATHER: f32 = 46.0;
+    use crate::app::{ACCOUNT_SWITCH_DURATION_SECS, AccountSwitchTransition};
+    const FEATHER: f32 = 56.0;
 
-    match &app.account_switch {
+    let frame_nr = ctx.cumulative_frame_nr();
+    let frame_dt = ctx.input(|input| input.unstable_dt).clamp(0.0, 0.12);
+
+    match &mut app.account_switch {
         AccountSwitchTransition::Idle => return,
-        AccountSwitchTransition::Capturing { since, .. } => {
-            if crate::motion::screen_reader_attached(ctx) {
-                if let AccountSwitchTransition::Capturing { target, .. } =
-                    std::mem::take(&mut app.account_switch)
-                {
-                    app.switch_account(&target);
+        AccountSwitchTransition::Capturing { .. } => {
+            crate::motion::request_frame(ctx);
+            return;
+        }
+        AccountSwitchTransition::Revealing {
+            elapsed,
+            last_frame,
+            ..
+        } => {
+            if *last_frame != Some(frame_nr) {
+                if last_frame.is_some() {
+                    *elapsed += frame_dt;
                 }
-                return;
-            }
-            let shot = ctx.input(|input| {
-                input.raw.events.iter().find_map(|event| match event {
-                    egui::Event::Screenshot {
-                        user_data, image, ..
-                    } if user_data
-                        .data
-                        .as_ref()
-                        .is_some_and(|data| data.downcast_ref::<AccountSwitchShot>().is_some()) =>
-                    {
-                        Some(std::sync::Arc::clone(image))
-                    }
-                    _ => None,
-                })
-            });
-            let timed_out = since.elapsed() >= CAPTURE_TIMEOUT;
-            if shot.is_some() || timed_out {
-                if let AccountSwitchTransition::Capturing { target, origin, .. } =
-                    std::mem::take(&mut app.account_switch)
-                {
-                    let texture = shot.map(|image| {
-                        ctx.load_texture(
-                            "account-switch-snapshot",
-                            std::sync::Arc::unwrap_or_clone(image),
-                            egui::TextureOptions::LINEAR,
-                        )
-                    });
-                    app.switch_account(&target);
-                    app.reveal_active_account(texture, origin);
-                }
-            } else {
-                ctx.request_repaint();
-                return;
+                *last_frame = Some(frame_nr);
             }
         }
-        AccountSwitchTransition::Revealing { .. } => {}
     }
 
     let AccountSwitchTransition::Revealing {
         snapshot,
-        started,
+        elapsed,
         origin,
         account_name,
         account_detail,
         account_key,
         avatar,
+        ..
     } = &app.account_switch
     else {
         return;
     };
 
-    if crate::motion::screen_reader_attached(ctx) {
-        app.account_switch = AccountSwitchTransition::Idle;
-        return;
-    }
-
-    let elapsed = started.elapsed().as_secs_f32();
-    let t = (elapsed / DURATION_SECS).clamp(0.0, 1.0);
+    let t = (*elapsed / ACCOUNT_SWITCH_DURATION_SECS).clamp(0.0, 1.0);
     if t >= 1.0 {
         app.account_switch = AccountSwitchTransition::Idle;
         return;
     }
 
-    let screen = ctx.content_rect();
+    let screen = ctx.viewport_rect();
     let origin = origin.unwrap_or_else(|| egui::pos2(screen.left() + 30.0, screen.bottom() - 88.0));
-    let progress = 1.0 - (1.0 - t).powi(5);
+    let progress = 1.0 - (1.0 - t).powi(3);
     let max_radius = [
         origin.distance(screen.left_top()),
         origin.distance(screen.right_top()),
@@ -817,53 +793,58 @@ fn account_switch_transition(app: &mut App, ctx: &egui::Context) {
     let hole = progress * (max_radius + FEATHER);
 
     let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
+        egui::Order::Debug,
         egui::Id::new("account-switch-transition"),
     ));
 
-    if let Some(texture) = snapshot {
-        painter.add(account_switch_portal_mesh(
-            screen,
-            texture.id(),
-            origin,
-            hole,
-            FEATHER,
-            max_radius,
-        ));
-    } else {
-        painter.rect_filled(
-            screen,
-            0.0,
-            app.palette
-                .window
-                .gamma_multiply((1.0 - progress) * 0.60),
-        );
+    let portal = match snapshot {
+        Some(texture) => Some((texture.id(), egui::Color32::WHITE)),
+        None => Some((egui::TextureId::Managed(0), app.palette.window.gamma_multiply(0.86))),
+    };
+    if let Some((tex_id, tint)) = portal {
+        let texture = snapshot.as_ref().map(|_| (tex_id, tint));
+        let mut mesh = account_switch_portal_mesh(screen, texture, origin, hole, FEATHER, max_radius);
+        if snapshot.is_none() {
+            // Paint a soft radial iris mask using solid palette tint so the portal
+            // opening stays clearly visible even when no GPU snapshot arrived.
+            for (index, vertex) in mesh.vertices.iter_mut().enumerate() {
+                if index >= 72 {
+                    vertex.color = tint;
+                }
+            }
+        }
+        painter.add(mesh);
     }
 
     let wave_r = hole + FEATHER * 0.45;
-    let ring_alpha = (1.0 - t).powf(1.35);
+    let ring_alpha = (1.0 - t).powf(1.25);
     painter.circle_stroke(
         origin,
         wave_r,
-        Stroke::new(10.0, app.palette.accent.gamma_multiply(ring_alpha * 0.16)),
+        Stroke::new(12.0, app.palette.accent.gamma_multiply(ring_alpha * 0.18)),
     );
     painter.circle_stroke(
         origin,
         wave_r,
-        Stroke::new(2.2, app.palette.accent.gamma_multiply(ring_alpha * 0.88)),
+        Stroke::new(2.4, app.palette.accent.gamma_multiply(ring_alpha * 0.92)),
     );
-    if hole > 24.0 {
+    if hole > 20.0 {
         painter.circle_stroke(
             origin,
-            (wave_r * 0.88).max(1.0),
-            Stroke::new(1.0, app.palette.accent.gamma_multiply(ring_alpha * 0.35)),
+            (wave_r * 0.86).max(1.0),
+            Stroke::new(1.2, app.palette.accent.gamma_multiply(ring_alpha * 0.42)),
         );
     }
 
     let enter = (t / 0.24).clamp(0.0, 1.0);
-    let enter_ease = 1.0 - (1.0 - enter).powi(3);
+    let enter_ease = {
+        const C1: f32 = 1.1;
+        const C3: f32 = C1 + 1.0;
+        let u = enter - 1.0;
+        1.0 + C3 * u * u * u + C1 * u * u
+    };
     let exit = ((1.0 - t) / 0.30).clamp(0.0, 1.0);
-    let pill_alpha = (enter_ease * exit).clamp(0.0, 1.0);
+    let pill_alpha = (enter.min(1.0) * exit).clamp(0.0, 1.0);
     if pill_alpha > 0.01 && screen.width() > 160.0 {
         let slide_y = -14.0 * (1.0 - enter_ease) + 6.0 * (1.0 - exit);
         let top = screen.top() + 26.0 + slide_y;
@@ -872,15 +853,15 @@ fn account_switch_transition(app: &mut App, ctx: &egui::Context) {
             .clone()
             .unwrap_or_else(|| crate::i18n::gettext(app.locale, "Active account").into_owned());
         egui::Area::new(egui::Id::new("account-switch-pill"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Debug)
             .interactable(false)
             .constrain(false)
             .anchor(Align2::CENTER_TOP, vec2(0.0, top - screen.top()))
             .show(ctx, |ui| {
                 ui.set_opacity(pill_alpha);
                 Frame::new()
-                    .fill(palette.surface.gamma_multiply(0.95))
-                    .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.60)))
+                    .fill(palette.surface.gamma_multiply(0.96))
+                    .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.65)))
                     .corner_radius(CornerRadius::same(22))
                     .inner_margin(Margin::symmetric(12, 8))
                     .shadow(egui::Shadow {
@@ -919,7 +900,7 @@ fn account_switch_transition(app: &mut App, ctx: &egui::Context) {
             });
     }
 
-    ctx.request_repaint();
+    crate::motion::request_frame(ctx);
 }
 
 fn toasts(app: &mut App, ctx: &egui::Context) {
@@ -951,18 +932,31 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
                 let error = toast.kind == ToastKind::Error;
                 // Errors appear at once: fading in needs frames that an idle
                 // window does not draw.
-                let alpha = if error {
-                    1.0
+                let (alpha, slide_y) = if error {
+                    (1.0, 0.0)
                 } else {
+                    const IN_SECS: f32 = 0.22;
+                    const OUT_SECS: f32 = 0.32;
                     let age = toast.created.elapsed().as_secs_f32();
-                    if age < 0.15 {
-                        age / 0.15
-                    } else if age > lifetime - 0.4 {
-                        ((lifetime - age) / 0.4).clamp(0.0, 1.0)
+                    if age < IN_SECS {
+                        let t = (age / IN_SECS).clamp(0.0, 1.0);
+                        let ease = 1.0 - (1.0 - t).powi(3);
+                        crate::motion::request_frame(ctx);
+                        (ease, 10.0 * (1.0 - ease))
+                    } else if age > lifetime - OUT_SECS {
+                        let t = ((lifetime - age) / OUT_SECS).clamp(0.0, 1.0);
+                        let ease = t * t * (3.0 - 2.0 * t);
+                        crate::motion::request_frame(ctx);
+                        (ease, -6.0 * (1.0 - ease))
                     } else {
-                        1.0
+                        let wait = (lifetime - OUT_SECS - age).max(0.01);
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f32(wait));
+                        (1.0, 0.0)
                     }
                 };
+                if slide_y.abs() > 0.1 {
+                    ui.add_space(slide_y.max(0.0));
+                }
                 ui.set_opacity(alpha);
                 Frame::new()
                     .fill(palette.overlay)
@@ -2028,7 +2022,8 @@ mod idle_tests {
         theme::install(&ctx);
         app.account_switch = crate::app::AccountSwitchTransition::Revealing {
             snapshot: None,
-            started: std::time::Instant::now(),
+            elapsed: 0.0,
+            last_frame: None,
             origin: Some(egui::pos2(36.0, 620.0)),
             account_name: "Personal".into(),
             account_detail: Some("+57 300 000 0000".into()),
@@ -2053,7 +2048,8 @@ mod idle_tests {
 
         app.account_switch = crate::app::AccountSwitchTransition::Revealing {
             snapshot: None,
-            started: std::time::Instant::now() - std::time::Duration::from_millis(550),
+            elapsed: crate::app::ACCOUNT_SWITCH_DURATION_SECS + 0.05,
+            last_frame: Some(0),
             origin: Some(egui::pos2(36.0, 620.0)),
             account_name: "Personal".into(),
             account_detail: None,
@@ -2074,6 +2070,70 @@ mod idle_tests {
         assert!(matches!(
             app.account_switch,
             crate::app::AccountSwitchTransition::Idle
+        ));
+    }
+
+    #[test]
+    fn account_switch_captures_screenshot_even_with_accesskit_active() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::AppDirs::under(root.path());
+        let first = crate::model::AccountId::parse("1").unwrap();
+        let second = crate::model::AccountId::parse("2").unwrap();
+        let (acc1, _) = crate::account::Account::detached(
+            &dirs,
+            first.clone(),
+            crate::settings::AccountSettings::default(),
+        )
+        .unwrap();
+        let (acc2, _) = crate::account::Account::detached(
+            &dirs,
+            second.clone(),
+            crate::settings::AccountSettings::default(),
+        )
+        .unwrap();
+        let mut app = App::headless(dirs, crate::settings::Settings::default()).0;
+        app.accounts = vec![acc1, acc2];
+        app.active = 0;
+        app.reveal_account_switches = true;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+
+        app.begin_account_switch(&ctx, second.clone(), Some(egui::pos2(24.0, 640.0)));
+        assert!(matches!(
+            app.account_switch,
+            crate::app::AccountSwitchTransition::Capturing { .. }
+        ));
+
+        let shot_event = egui::Event::Screenshot {
+            viewport_id: egui::ViewportId::ROOT,
+            user_data: egui::UserData::new(crate::app::AccountSwitchShot),
+            image: std::sync::Arc::new(egui::ColorImage::filled([8, 8], egui::Color32::BLACK)),
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 640.0),
+                )),
+                events: vec![shot_event],
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            },
+            |ui| {
+                app.settle_account_switch(ui.ctx());
+                account_switch_transition(&mut app, ui.ctx());
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.accounts[app.active].id, second);
+        assert!(matches!(
+            app.account_switch,
+            crate::app::AccountSwitchTransition::Revealing {
+                snapshot: Some(_),
+                ..
+            }
         ));
     }
 }

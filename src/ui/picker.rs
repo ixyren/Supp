@@ -73,6 +73,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     } else {
         app.picker_recent = None;
     }
+    let open_t = if cfg!(test) {
+        if app.picker.is_some() && app.reaction_target.is_none() {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        ctx.animate_bool_with_time(
+            egui::Id::new("picker-open-anim"),
+            app.picker.is_some() && app.reaction_target.is_none(),
+            0.14,
+        )
+    };
     if app.reaction_target.is_some() {
         reaction_picker(app, ctx);
         return;
@@ -84,15 +97,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(anchor) = app.picker_anchor else {
         return;
     };
+    let ease = 1.0 - (1.0 - open_t).powi(3);
     let screen = ctx.content_rect();
     let x = anchor
         .left()
         .clamp(screen.left() + 8.0, (screen.right() - WIDTH - 8.0).max(8.0));
-    let y = (anchor.top() - HEIGHT - 10.0).max(screen.top() + 8.0);
+    let y = (anchor.top() - HEIGHT - 10.0).max(screen.top() + 8.0) + (1.0 - ease) * 10.0;
     let area = egui::Area::new(area_id())
         .fixed_pos(pos2(x, y))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.set_opacity(ease);
             Frame::new()
                 .fill(palette.overlay)
                 .stroke(Stroke::new(1.0, palette.outline))
@@ -786,7 +801,7 @@ fn emoji_grid(
                     ui.painter().text(
                         pos2(rect.left() + 4.0, rect.bottom() - 8.0),
                         Align2::LEFT_BOTTOM,
-                        gettext(locale, *label),
+                        gettext(locale, label),
                         theme::semibold(12.5),
                         palette.secondary,
                     );
@@ -2062,12 +2077,16 @@ impl FileStamp {
     }
 }
 
+/// How often cached sticker motion metadata re-checks `std::fs::metadata`.
+const MOTION_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// A memoized motion probe: the animated flag plus the file stamp it was read
-/// from.
+/// from and when it was last verified on disk.
 #[derive(Clone, Debug, PartialEq)]
 struct MotionEntry {
     animated: bool,
     stamp: FileStamp,
+    checked: std::time::Instant,
 }
 
 /// Caches one motion probe per sticker path, re-probing only when the file
@@ -2084,11 +2103,43 @@ impl MotionMemo {
     /// A failed probe is not memoized: on Windows a sharing violation or a
     /// transient read error would otherwise be remembered as "still" and an
     /// animated sticker would stay misclassified until the file next changed.
+    #[cfg(test)]
     fn moves(&mut self, path: &Path, probe: impl FnOnce(&Path) -> Option<bool>) -> bool {
+        self.moves_with_interval(
+            path,
+            std::time::Instant::now(),
+            std::time::Duration::ZERO,
+            probe,
+        )
+    }
+
+    fn moves_throttled(
+        &mut self,
+        path: &Path,
+        now: std::time::Instant,
+        probe: impl FnOnce(&Path) -> Option<bool>,
+    ) -> bool {
+        self.moves_with_interval(path, now, MOTION_RECHECK_INTERVAL, probe)
+    }
+
+    fn moves_with_interval(
+        &mut self,
+        path: &Path,
+        now: std::time::Instant,
+        interval: std::time::Duration,
+        probe: impl FnOnce(&Path) -> Option<bool>,
+    ) -> bool {
+        if !interval.is_zero()
+            && let Some(entry) = self.0.get(path)
+            && now.saturating_duration_since(entry.checked) < interval
+        {
+            return entry.animated;
+        }
         let stamp = FileStamp::of(path);
-        if let Some(entry) = self.0.get(path)
+        if let Some(entry) = self.0.get_mut(path)
             && entry.stamp == stamp
         {
+            entry.checked = now;
             return entry.animated;
         }
         let Some(animated) = probe(path) else {
@@ -2096,8 +2147,14 @@ impl MotionMemo {
             // next frame retries instead of trusting a transient error.
             return false;
         };
-        self.0
-            .insert(path.to_path_buf(), MotionEntry { animated, stamp });
+        self.0.insert(
+            path.to_path_buf(),
+            MotionEntry {
+                animated,
+                stamp,
+                checked: now,
+            },
+        );
         animated
     }
 }
@@ -2141,9 +2198,10 @@ fn pack_holds(pack: &StickerPack, hash: &str) -> bool {
 /// Returns whether a sticker moves, probing each path once and re-probing
 /// only when the file changes on disk.
 pub(crate) fn moves(ctx: &egui::Context, path: &Path) -> bool {
+    let now = std::time::Instant::now();
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<MotionMemo>(egui::Id::new("animated-sticker-paths"))
-            .moves(path, probe_motion)
+            .moves_throttled(path, now, probe_motion)
     })
 }
 
@@ -2240,6 +2298,33 @@ mod motion_tests {
         assert!(memo.moves(&path, probe), "the successful probe is memoized");
         assert_eq!(reads.get(), 2, "a memoized success is not re-read");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sticker_motion_throttles_recheck_within_interval() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("throttled.webp");
+        std::fs::write(&path, b"RIFF0000WEBPANIM").expect("writes animated header");
+        let mut memo = MotionMemo::default();
+        let start = std::time::Instant::now();
+        let reads = std::cell::Cell::new(0usize);
+        let probe = |path: &Path| {
+            reads.set(reads.get() + 1);
+            probe_motion(path)
+        };
+        assert!(memo.moves_throttled(&path, start, probe));
+        assert_eq!(reads.get(), 1);
+        // Overwrite file within the throttle window; should return cached result without disk probe.
+        std::fs::write(&path, b"RIFF0000WEBPVP8X still").expect("writes still header");
+        assert!(memo.moves_throttled(&path, start + std::time::Duration::from_millis(500), probe));
+        assert_eq!(reads.get(), 1);
+        // After interval elapses, disk stamp change is detected.
+        assert!(!memo.moves_throttled(
+            &path,
+            start + MOTION_RECHECK_INTERVAL + std::time::Duration::from_millis(50),
+            probe
+        ));
+        assert_eq!(reads.get(), 2);
     }
 }
 

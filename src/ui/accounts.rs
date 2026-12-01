@@ -66,6 +66,7 @@ pub fn avatar_button(app: &mut App, ui: &mut egui::Ui, size: f32) -> egui::Respo
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if let Some(step) = wheel_step(app, ui, &response) {
+        app.account_switch_origin = Some(response.rect.center());
         app.actions.push(Action::CycleAccount(step));
     }
     menu(app, &response);

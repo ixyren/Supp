@@ -1344,13 +1344,15 @@ pub fn paint_spinner(ui: &egui::Ui, rect: egui::Rect, size: f32, color: Color32)
     if !ui.is_rect_visible(rect) {
         return;
     }
-    crate::motion::request_frame_after(ui.ctx(), std::time::Duration::from_millis(33));
+    crate::motion::request_frame(ui.ctx());
     let radius = size / 2.0 - 2.0;
-    let start = ui.input(|input| input.time) * std::f64::consts::TAU * 1.2;
-    let sweep = 250_f64.to_radians();
-    let points = (0..20)
+    let time = ui.input(|input| input.time);
+    let start = time * std::f64::consts::TAU * 1.15;
+    let breath = 0.5 + 0.5 * (time * 2.4).sin();
+    let sweep = (110.0 + 160.0 * breath).to_radians();
+    let points = (0..22)
         .map(|index| {
-            let angle = start + sweep * f64::from(index) / 19.0;
+            let angle = start + sweep * f64::from(index) / 21.0;
             let (sin, cos) = angle.sin_cos();
             rect.center() + radius * egui::vec2(cos as f32, sin as f32)
         })

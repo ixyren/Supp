@@ -183,6 +183,12 @@ const VOICE_FETCH_HOLD: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub(crate) struct AccountSwitchShot;
 
+/// How long an account switch waits for a viewport screenshot before falling
+/// back to a radial iris reveal.
+pub(crate) const ACCOUNT_SWITCH_CAPTURE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Total duration of the account-switch portal reveal animation in seconds.
+pub(crate) const ACCOUNT_SWITCH_DURATION_SECS: f32 = 0.56;
+
 /// Visual state of the animated transition when switching between accounts.
 #[derive(Default)]
 pub(crate) enum AccountSwitchTransition {
@@ -195,7 +201,8 @@ pub(crate) enum AccountSwitchTransition {
     },
     Revealing {
         snapshot: Option<egui::TextureHandle>,
-        started: Instant,
+        elapsed: f32,
+        last_frame: Option<u64>,
         origin: Option<egui::Pos2>,
         account_name: String,
         account_detail: Option<String>,
@@ -501,10 +508,16 @@ pub struct App {
     /// Whether palette changes are revealed. Off in tests, whose frames send
     /// no screenshots and would hold the old palette.
     pub reveal_theme_changes: bool,
+    /// Whether account switches play the portal reveal animation. Off by
+    /// default in tests, which inspect synchronous state transitions unless
+    /// testing the animation explicitly.
+    pub reveal_account_switches: bool,
     /// Animated portal transition when switching between WhatsApp accounts.
     pub(crate) account_switch: AccountSwitchTransition,
     /// Last pointer origin where the user initiated an account switch.
     pub(crate) account_switch_origin: Option<egui::Pos2>,
+    /// Last second timestamp when expired chat pins were swept.
+    last_pin_sweep: i64,
     zoom_applied: bool,
     /// The wallpaper image named in the settings, decoded off this thread.
     pub wallpaper_image: crate::wallpaper::CustomImage,
@@ -1048,18 +1061,20 @@ impl JumpHighlight {
     }
 
     /// The flash's strength `elapsed` seconds after the message came into
-    /// view: a quick rise, a hold, then a fade to nothing.
+    /// view: a quick rise, a hold, then a smooth fade to nothing.
     pub fn strength(elapsed: f64) -> f32 {
         const RISE: f64 = 0.15;
         const HOLD: f64 = 0.9;
         let strength = if elapsed < 0.0 {
             0.0
         } else if elapsed < RISE {
-            elapsed / RISE
+            let t = (elapsed / RISE).clamp(0.0, 1.0);
+            1.0 - (1.0 - t).powi(3)
         } else if elapsed < HOLD {
             1.0
         } else {
-            1.0 - (elapsed - HOLD) / (Self::DURATION - HOLD)
+            let t = (1.0 - (elapsed - HOLD) / (Self::DURATION - HOLD)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
         };
         strength.clamp(0.0, 1.0) as f32
     }
@@ -1628,8 +1643,10 @@ impl App {
             applied_dark: None,
             theme_transition: fastframe_theme::Transition::default(),
             reveal_theme_changes: !cfg!(test),
+            reveal_account_switches: !cfg!(test),
             account_switch: AccountSwitchTransition::Idle,
             account_switch_origin: None,
+            last_pin_sweep: 0,
             zoom_applied: false,
             wallpaper_image: crate::wallpaper::CustomImage::default(),
             scroll_chats_to_top: false,
@@ -1990,7 +2007,10 @@ impl App {
 
     /// Moves one account along, at most once per [`ACCOUNT_WHEEL_REST`]: one
     /// turn of a wheel is several events, and a switch is heavy.
-    fn cycle_account(&mut self, step: i8, now: Instant) {
+    fn cycle_account(&mut self, ctx: &egui::Context, step: i8, now: Instant) {
+        if self.accounts.len() < 2 || step == 0 {
+            return;
+        }
         if self
             .account_wheeled
             .is_some_and(|at| now.duration_since(at) < ACCOUNT_WHEEL_REST)
@@ -2002,10 +2022,82 @@ impl App {
         };
         self.account_wheeled = Some(now);
         let id = self.accounts[next].id.clone();
-        self.switch_account(&id);
-        if !cfg!(test) {
-            let origin = self.account_switch_origin.take();
-            self.reveal_active_account(None, origin);
+        let origin = self.account_switch_origin.take();
+        self.begin_account_switch(ctx, id, origin);
+    }
+
+    /// Starts switching to `target`, capturing a screenshot of the outgoing
+    /// account first so [`Self::settle_account_switch`] can reveal the new one
+    /// with the portal transition.
+    pub(crate) fn begin_account_switch(
+        &mut self,
+        ctx: &egui::Context,
+        target: AccountId,
+        origin: Option<egui::Pos2>,
+    ) {
+        if self.accounts[self.active].id == target
+            || !self.accounts.iter().any(|account| account.id == target)
+        {
+            return;
+        }
+        if !self.reveal_account_switches {
+            self.switch_account(&target);
+            return;
+        }
+        self.account_switch = AccountSwitchTransition::Capturing {
+            target,
+            origin,
+            since: Instant::now(),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+            AccountSwitchShot,
+        )));
+        crate::motion::request_frame(ctx);
+    }
+
+    /// Settles a pending screenshot capture before the UI paints the frame so
+    /// the first reveal frame shows the newly active account underneath.
+    pub(crate) fn settle_account_switch(&mut self, ctx: &egui::Context) {
+        let AccountSwitchTransition::Capturing { since, .. } = &self.account_switch else {
+            return;
+        };
+        let shot = ctx.input(|input| {
+            input
+                .raw
+                .events
+                .iter()
+                .chain(input.events.iter())
+                .find_map(|event| match event {
+                    egui::Event::Screenshot {
+                        user_data, image, ..
+                    } if user_data
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data.downcast_ref::<AccountSwitchShot>().is_some()) =>
+                    {
+                        Some(std::sync::Arc::clone(image))
+                    }
+                    _ => None,
+                })
+        });
+        let timed_out = since.elapsed() >= ACCOUNT_SWITCH_CAPTURE_TIMEOUT;
+        if shot.is_some() || timed_out {
+            if let AccountSwitchTransition::Capturing { target, origin, .. } =
+                std::mem::take(&mut self.account_switch)
+            {
+                let texture = shot.map(|image| {
+                    ctx.load_texture(
+                        "account-switch-snapshot",
+                        std::sync::Arc::unwrap_or_clone(image),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                self.switch_account(&target);
+                self.reveal_active_account(texture, origin);
+                crate::motion::request_frame(ctx);
+            }
+        } else {
+            crate::motion::request_frame(ctx);
         }
     }
 
@@ -2027,7 +2119,8 @@ impl App {
         let avatar = (!me.is_empty()).then(|| active.avatar(&me)).flatten();
         self.account_switch = AccountSwitchTransition::Revealing {
             snapshot,
-            started: Instant::now(),
+            elapsed: 0.0,
+            last_frame: None,
             origin,
             account_name,
             account_detail,
@@ -2215,7 +2308,7 @@ impl App {
         self.active = self.accounts.len() - 1;
         self.adding_account = true;
         self.page = Page::Chats;
-        if !cfg!(test) {
+        if self.reveal_account_switches {
             let origin = self.account_switch_origin.take();
             self.reveal_active_account(None, origin);
         }
@@ -3671,6 +3764,22 @@ impl App {
                 !chat.archived && !chat.locked && chat.looks_unread() && filter.matches(chat)
             })
             .count()
+    }
+
+    /// Computes unread counts for every [`ChatFilter`] in a single scan over `self.chats`.
+    pub fn unread_filter_counts(&self) -> [usize; ChatFilter::EVERY.len()] {
+        let mut counts = [0usize; ChatFilter::EVERY.len()];
+        for chat in &self.chats {
+            if chat.archived || chat.locked || !chat.looks_unread() {
+                continue;
+            }
+            for (index, filter) in ChatFilter::EVERY.iter().enumerate() {
+                if *filter != ChatFilter::All && filter.matches(chat) {
+                    counts[index] += 1;
+                }
+            }
+        }
+        counts
     }
 
     /// The taskbar count: unarchived, unmuted, unlocked chats that look
@@ -7263,15 +7372,20 @@ impl App {
         // cache the footer and the message menu read, so an expired pin stops
         // painting its mark and stops offering Unpin.
         let stamp = crate::util::now();
-        let account = &mut **self;
-        for (chat, rows) in &account.chat_pins {
-            let Some(ids) = account.pins.get_mut(chat) else {
-                continue;
-            };
-            ids.retain(|id| {
-                rows.iter()
-                    .any(|row| row.id == *id && row.expires_at > stamp)
-            });
+        if stamp != self.last_pin_sweep {
+            self.last_pin_sweep = stamp;
+            let account = &mut **self;
+            if !account.chat_pins.is_empty() && !account.pins.is_empty() {
+                for (chat, rows) in &account.chat_pins {
+                    let Some(ids) = account.pins.get_mut(chat) else {
+                        continue;
+                    };
+                    ids.retain(|id| {
+                        rows.iter()
+                            .any(|row| row.id == *id && row.expires_at > stamp)
+                    });
+                }
+            }
         }
     }
 
@@ -10466,25 +10580,10 @@ impl App {
             // Route through the configured window-close behavior.
             Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Action::SwitchAccount(id) => {
-                if cfg!(test)
-                    || crate::motion::screen_reader_attached(ctx)
-                    || self.accounts[self.active].id == id
-                {
-                    self.switch_account(&id);
-                } else if self.accounts.iter().any(|account| account.id == id) {
-                    let origin = self.account_switch_origin.take();
-                    self.account_switch = AccountSwitchTransition::Capturing {
-                        target: id,
-                        origin,
-                        since: Instant::now(),
-                    };
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                        egui::UserData::new(AccountSwitchShot),
-                    ));
-                    ctx.request_repaint();
-                }
+                let origin = self.account_switch_origin.take();
+                self.begin_account_switch(ctx, id, origin);
             }
-            Action::CycleAccount(step) => self.cycle_account(step, Instant::now()),
+            Action::CycleAccount(step) => self.cycle_account(ctx, step, Instant::now()),
             Action::AddAccount => self.add_account(),
             Action::CancelAddAccount => {
                 // Back to the account the window showed before; leaving an
@@ -10498,7 +10597,7 @@ impl App {
                     })
                 {
                     self.switch_account(&back);
-                    if !cfg!(test) {
+                    if self.reveal_account_switches {
                         let origin = self.account_switch_origin.take();
                         self.reveal_active_account(None, origin);
                     }
@@ -11912,6 +12011,7 @@ impl App {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
         self.apply_theme(ctx);
+        self.settle_account_switch(ctx);
         let user_input = ctx.input(|input| input.events.iter().any(is_user_input));
         if user_input {
             self.app_lock.note_input();
@@ -11965,13 +12065,17 @@ impl App {
         self.theme_transition.paint(ctx);
         // Release the image caches of everything that scrolled away.
         crate::image_cache::sweep(ctx);
-        // Only fading info toasts animate. Errors wait for the reader.
-        if self
-            .toasts
-            .iter()
-            .any(|toast| toast.kind == ToastKind::Info)
+        // Info toast repaints are scheduled dynamically by `ui::toasts` during
+        // fade-in/out; while locked, wake once when the earliest info toast expires.
+        if locked
+            && let Some(wait) = self
+                .toasts
+                .iter()
+                .filter(|toast| toast.kind == ToastKind::Info)
+                .map(|toast| INFO_TOAST_LIFETIME.saturating_sub(toast.created.elapsed()))
+                .min()
         {
-            ctx.request_repaint_after(Duration::from_millis(120));
+            ctx.request_repaint_after(wait.max(Duration::from_millis(16)));
         }
     }
 
@@ -13701,14 +13805,15 @@ mod tests {
         assert_eq!(super::cycled(0, 3, -1), Some(2));
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _commands) = two_accounts(directory.path());
+        let ctx = egui::Context::default();
         let now = Instant::now();
         let active = app.active;
-        app.cycle_account(1, now);
+        app.cycle_account(&ctx, 1, now);
         assert_ne!(app.active, active);
         // The same turn's next event.
-        app.cycle_account(1, now + Duration::from_millis(50));
+        app.cycle_account(&ctx, 1, now + Duration::from_millis(50));
         assert_ne!(app.active, active);
-        app.cycle_account(1, now + super::ACCOUNT_WHEEL_REST);
+        app.cycle_account(&ctx, 1, now + super::ACCOUNT_WHEEL_REST);
         assert_eq!(app.active, active);
     }
 

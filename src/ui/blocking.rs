@@ -109,7 +109,7 @@ pub(super) fn list(app: &mut App, ui: &mut egui::Ui) {
         palette.text,
     );
     if app.blocklist.loading || app.blocklist.pending {
-        ui.spinner();
+        crate::theme::spinner(ui, 18.0, palette.accent);
     }
     if !app.is_connected() {
         theme::paragraph(

@@ -615,14 +615,12 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     }
     let palette = app.palette;
     ui.add_space(8.0);
+    let counts = app.unread_filter_counts();
     let output = widgets::chip_scroll_row(ui, "chat-filters", |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-            for filter in ChatFilter::EVERY {
-                let count = match filter {
-                    ChatFilter::All => 0,
-                    _ => app.unread_chats(filter),
-                };
+            for (index, filter) in ChatFilter::EVERY.into_iter().enumerate() {
+                let count = counts[index];
                 let selected = !app.locked_folder_open()
                     && !app.show_archived
                     && app.label_filter.is_none()
