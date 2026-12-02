@@ -290,11 +290,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 story_header(app, ui, &item, &author_name, &mut actions);
             });
 
-        // Main story stage + side prev/next arrows.
-        let stage = ui.available_rect_before_wrap().shrink2(vec2(18.0, 14.0));
-        if stage.is_positive() {
-            story_stage(app, ui, stage, &item, &mut actions);
-            navigation_buttons(app, ui, stage, &mut actions);
+        // Main story stage + side prev/next arrows, plus bottom reply bar for contacts' statuses.
+        let available = ui.available_rect_before_wrap();
+        if available.is_positive() {
+            let reply_reserve = if !item.from_me { 64.0 } else { 0.0 };
+            let reply_top = (available.bottom() - reply_reserve).max(available.top() + 120.0);
+            let stage_outer = Rect::from_min_max(available.min, pos2(available.max.x, reply_top));
+            let stage = stage_outer.shrink2(vec2(18.0, 12.0));
+            if stage.is_positive() {
+                story_stage(app, ui, stage, &item, &mut actions);
+                navigation_buttons(app, ui, stage, &mut actions);
+            }
+            if !item.from_me {
+                let reply_rect = Rect::from_min_max(
+                    pos2(available.left() + 18.0, reply_top + 4.0),
+                    pos2(available.right() - 18.0, available.bottom() - 10.0),
+                );
+                if reply_rect.is_positive() {
+                    reply_bar(app, ui, reply_rect, &item, &mut actions);
+                }
+            }
         }
     });
 
@@ -345,8 +360,16 @@ fn compute_story_progress(
             }
         }
         Content::Text { .. } | Content::Image { .. } => {
+            let composing_reply = !item.from_me
+                && (!app.status_reply.trim().is_empty()
+                    || ctx.memory(|m| m.has_focus(egui::Id::new("status-reply-field"))));
             let mut elapsed = app.status_elapsed;
-            if !app.status_paused && !downloading && media_ready && !modal_open {
+            if !app.status_paused
+                && !composing_reply
+                && !downloading
+                && media_ready
+                && !modal_open
+            {
                 if let Some(started) = app.status_started {
                     elapsed += started.elapsed().as_secs_f32();
                 }
@@ -941,6 +964,87 @@ fn navigation_buttons(
         1,
         gettext(app.locale, "Next status").as_ref(),
     );
+}
+
+fn reply_bar(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    item: &StatusItem,
+    actions: &mut Vec<Action>,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let bar_rect = Rect::from_center_size(
+        rect.center(),
+        vec2(rect.width().min(540.0), rect.height().min(44.0)),
+    );
+    ui.painter().rect(
+        bar_rect,
+        CornerRadius::same(22),
+        palette.surface,
+        Stroke::new(1.0, palette.surface_active),
+        egui::StrokeKind::Inside,
+    );
+    let inner = bar_rect.shrink2(vec2(14.0, 5.0));
+    let btn_size = 32.0;
+    let text_rect = Rect::from_min_max(
+        inner.min,
+        pos2((inner.max.x - btn_size - 8.0).max(inner.min.x + 60.0), inner.max.y),
+    );
+    let btn_rect = Rect::from_center_size(
+        pos2(inner.max.x - btn_size * 0.5, inner.center().y),
+        Vec2::splat(btn_size),
+    );
+
+    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+    let text_resp = text_ui
+        .centered_and_justified(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.status_reply)
+                    .id(egui::Id::new("status-reply-field"))
+                    .frame(Frame::NONE)
+                    .text_color(palette.text)
+                    .hint_text(gettext(locale, "Reply to status...").as_ref())
+                    .desired_width(f32::INFINITY),
+            )
+        })
+        .inner;
+
+    let can_send = !app.status_reply.trim().is_empty();
+    let send_resp = ui
+        .interact(btn_rect, egui::Id::new("status-reply-send"), Sense::click())
+        .on_hover_cursor(if can_send {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        })
+        .on_hover_text(gettext(locale, "Send").as_ref());
+    let btn_fill = if !can_send {
+        palette.surface_active
+    } else if send_resp.hovered() {
+        palette.accent_hover
+    } else {
+        palette.accent
+    };
+    let icon_color = if can_send {
+        Color32::WHITE
+    } else {
+        palette.secondary
+    };
+    ui.painter()
+        .circle_filled(btn_rect.center(), btn_size * 0.5, btn_fill);
+    theme::paint_icon(ui, Icon::Send, btn_rect, 16.0, icon_color);
+
+    let enter_submitted =
+        text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if can_send && ((send_resp.clicked()) || enter_submitted) {
+        actions.push(Action::ReplyToStatus {
+            sender: item.sender.clone(),
+            status_id: item.id.clone(),
+            text: app.status_reply.clone(),
+        });
+    }
 }
 
 fn suggested_status_filename(item: &StatusItem, author: &str) -> String {

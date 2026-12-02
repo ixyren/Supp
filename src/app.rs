@@ -694,6 +694,8 @@ pub struct App {
     pub pending: Vec<Staged>,
     /// Whether the single staged photo will be sent as view-once media.
     pub(crate) pending_view_once: bool,
+    /// Whether staged photos/videos should be sent in HD instead of compressed SD.
+    pub(crate) pending_hd: bool,
     /// The next identity to give a staged attachment.
     next_pending_id: AttachmentId,
     /// Whether the composer plus menu is open or closing.
@@ -1101,6 +1103,7 @@ pub(crate) struct AttachmentDraft {
     /// than from the crop that came out of it.
     pub(crate) pending: Vec<Staged>,
     pub(crate) view_once: bool,
+    pub(crate) hd: bool,
     quoting: Option<crate::model::ReplyTarget>,
 }
 
@@ -1156,9 +1159,13 @@ impl App {
     /// Stages an attachment and answers with the identity the backend names
     /// when it is done with it.
     pub fn stage(&mut self, item: Pending) -> AttachmentId {
+        let was_empty = self.pending.is_empty();
         let staged = self.prepare_staged(item);
         let id = staged.id;
         self.pending.push(staged);
+        if was_empty {
+            self.pending_hd = self.settings.media_quality.is_hd();
+        }
         id
     }
 
@@ -1206,6 +1213,21 @@ impl App {
 
     fn set_pending_view_once(&mut self, view_once: bool) {
         self.pending_view_once = view_once && self.pending_supports_view_once();
+    }
+
+    /// Whether any staged attachment is an image or video whose upload quality (HD/SD) can be chosen.
+    pub(crate) fn pending_supports_quality(&self) -> bool {
+        self.pending.iter().any(|staged| match &staged.item {
+            Pending::Picture { .. } => true,
+            Pending::File(path) => {
+                Pending::is_picture_file(path) || Pending::is_video_file(path)
+            }
+            Pending::Document(_) => false,
+        })
+    }
+
+    fn set_pending_hd(&mut self, hd: bool) {
+        self.pending_hd = hd && self.pending_supports_quality();
     }
 
     /// The identity for the next attachment, whether it lands in the composer
@@ -1263,6 +1285,13 @@ impl Pending {
         mime_guess2::from_path(path)
             .first_raw()
             .is_some_and(|mime| matches!(mime, "image/jpeg" | "image/png" | "image/webp"))
+    }
+
+    /// Whether the file guesses as a video attachment (`video/*`).
+    pub fn is_video_file(path: &std::path::Path) -> bool {
+        mime_guess2::from_path(path)
+            .first()
+            .is_some_and(|mime| mime.type_() == "video")
     }
 }
 
@@ -1740,6 +1769,7 @@ impl App {
             emoji_jump: None,
             pending: Vec::new(),
             pending_view_once: false,
+            pending_hd: false,
             next_pending_id: 0,
             composer_tools_open: false,
             player: Player::new(waker.clone()),
@@ -1991,6 +2021,7 @@ impl App {
         self.picker = None;
         self.pending.clear();
         self.pending_view_once = false;
+        self.pending_hd = false;
         self.forget_unstaged_pictures();
         self.reply_to = None;
         self.editing = None;
@@ -2010,11 +2041,13 @@ impl App {
             let attachments = self.attachment_drafts.remove(&id).unwrap_or_default();
             self.pending = attachments.pending;
             self.pending_view_once = attachments.view_once;
+            self.pending_hd = attachments.hd;
             self.reply_to = attachments.quoting;
         } else {
             self.composer.clear();
             self.composer_mentions.clear();
             self.pending_view_once = false;
+            self.pending_hd = false;
         }
         self.focus_composer = self.open_chat.is_some();
     }
@@ -2240,6 +2273,7 @@ impl App {
         self.gif_error = None;
         self.pending.clear();
         self.pending_view_once = false;
+        self.pending_hd = false;
         self.forget_unstaged_pictures();
         self.invite = None;
         self.message_receipts = None;
@@ -3123,6 +3157,7 @@ impl App {
             self.composer_mentions.clear();
             self.pending.clear();
             self.pending_view_once = false;
+            self.pending_hd = false;
             self.forget_unstaged_pictures();
             self.reply_to = None;
             self.editing = None;
@@ -3323,6 +3358,15 @@ impl App {
         self.status_paused = false;
         self.status_elapsed = 0.0;
         self.status_started = Some(Instant::now());
+        self.status_reply.clear();
+
+        if let Content::Video { media, .. } = &target.content
+            && let Some(path) = media.path.as_ref().filter(|path| path.is_file())
+        {
+            let key = Self::status_media_key(&target.id);
+            self.video.set_expanded(true);
+            self.video.toggle(&key, path);
+        }
 
         if !target.viewed {
             if let Some(known) = self.statuses.iter_mut().find(|item| item.id == target.id) {
@@ -5589,10 +5633,29 @@ impl App {
             Event::StatusUpserted(item) => {
                 self.statuses_downloading.remove(&item.id);
                 self.statuses_errors.remove(&item.id);
+                let auto_play_video = if live
+                    && self.page == Page::Statuses
+                    && !self.status_paused
+                    && self
+                        .current_status()
+                        .is_some_and(|current| current.id == item.id)
+                    && let Content::Video { media, .. } = &item.content
+                    && let Some(path) = media.path.as_ref().filter(|path| path.is_file())
+                {
+                    Some((Self::status_media_key(&item.id), path.clone()))
+                } else {
+                    None
+                };
                 if let Some(existing) = self.statuses.iter_mut().find(|known| known.id == item.id) {
                     *existing = item;
                 } else {
                     self.statuses.push(item);
+                }
+                if let Some((key, path)) = auto_play_video
+                    && self.video.message() != Some(key.as_str())
+                {
+                    self.video.set_expanded(true);
+                    self.video.toggle(&key, &path);
                 }
             }
             Event::StatusDeleted(id) => {
@@ -5879,6 +5942,7 @@ impl App {
                 if live {
                     self.pending.clear();
                     self.pending_view_once = false;
+                    self.pending_hd = false;
                     self.reply_to = None;
                     self.composer.clear();
                     self.composer_mentions.clear();
@@ -6445,6 +6509,7 @@ impl App {
                 paths,
                 documents,
                 view_once,
+                hd,
                 caption,
             } => {
                 let pending = if documents {
@@ -6452,7 +6517,13 @@ impl App {
                 } else {
                     Pending::File
                 };
-                self.restore_attachments(&chat, paths.into_iter().map(pending), quoting, view_once);
+                self.restore_attachments(
+                    &chat,
+                    paths.into_iter().map(pending),
+                    quoting,
+                    view_once,
+                    hd,
+                );
                 self.restore_text(&chat, caption.unwrap_or_default());
             }
             Unsent::Image {
@@ -6460,6 +6531,7 @@ impl App {
                 height,
                 rgba,
                 view_once,
+                hd,
                 caption,
             } => {
                 self.restore_attachments(
@@ -6472,6 +6544,7 @@ impl App {
                     }],
                     quoting,
                     view_once,
+                    hd,
                 );
                 self.restore_text(&chat, caption.unwrap_or_default());
             }
@@ -6504,9 +6577,11 @@ impl App {
         pending: impl IntoIterator<Item = Pending>,
         quoting: Option<crate::model::ReplyTarget>,
         view_once: bool,
+        hd: bool,
     ) {
         if !self.events_hidden && self.open_chat.as_deref() == Some(chat) {
             let preserve_view_once = self.pending_view_once || view_once;
+            let preserve_hd = self.pending_hd || hd;
             for item in pending {
                 self.stage(item);
             }
@@ -6514,6 +6589,7 @@ impl App {
             // send_pending refuses an unsupported combination until the user
             // removes the extra attachments or explicitly turns the option off.
             self.pending_view_once = preserve_view_once;
+            self.pending_hd = preserve_hd;
         } else if self.chat(chat).is_some() {
             // Named here as well, so the draft carries an identity back with
             // the attachment rather than handing out a new one later.
@@ -6524,6 +6600,7 @@ impl App {
             let draft = self.attachment_drafts.entry(chat.to_owned()).or_default();
             draft.pending.extend(staged);
             draft.view_once |= view_once;
+            draft.hd |= hd;
             if draft.quoting.is_none() {
                 draft.quoting = quoting;
             }
@@ -7003,6 +7080,7 @@ impl App {
             let attachments = self.attachment_drafts.remove(&id).unwrap_or_default();
             self.pending = attachments.pending;
             self.pending_view_once = attachments.view_once;
+            self.pending_hd = attachments.hd;
             // A search belongs to the chat it was typed in.
             self.close_chat_search();
             self.close_info();
@@ -7473,11 +7551,13 @@ impl App {
             let draft = AttachmentDraft {
                 pending: std::mem::take(&mut self.pending),
                 view_once: self.pending_view_once,
+                hd: self.pending_hd,
                 quoting: self.reply_to.take(),
             };
             self.attachment_drafts.insert(chat.to_owned(), draft);
         }
         self.pending_view_once = false;
+        self.pending_hd = false;
     }
 
     /// Adds files to the open chat's composer.
@@ -7553,7 +7633,9 @@ impl App {
             return;
         }
         let view_once = self.pending_view_once;
+        let hd = self.pending_hd && self.pending_supports_quality();
         self.pending_view_once = false;
+        self.pending_hd = false;
         self.drafts.remove(&chat);
         self.draft_mentions.remove(&chat);
         self.store_draft(&chat, "");
@@ -7626,6 +7708,7 @@ impl App {
                     height,
                     rgba,
                     view_once,
+                    hd,
                     caption,
                     mentions,
                     quoting,
@@ -7635,6 +7718,7 @@ impl App {
                     paths,
                     documents,
                     view_once,
+                    hd,
                     caption,
                     mentions,
                     quoting,
@@ -7660,11 +7744,13 @@ impl App {
             paths.len(),
             if paths.len() == 1 { "" } else { "s" }
         ));
+        let hd = self.settings.media_quality.is_hd();
         self.backend.send(Command::SendFiles {
             chat,
             paths,
             documents: false,
             view_once: false,
+            hd,
             caption: None,
             mentions: Vec::new(),
             quoting: None,
@@ -9256,11 +9342,15 @@ impl App {
                 if index < self.pending.len() {
                     self.pending.remove(index);
                     self.pending_view_once &= !self.pending.is_empty();
+                    self.pending_hd &= self.pending_supports_quality();
                     self.forget_unstaged_pictures();
                 }
             }
             Action::SetPendingViewOnce(view_once) => {
                 self.set_pending_view_once(view_once);
+            }
+            Action::SetPendingHd(hd) => {
+                self.set_pending_hd(hd);
             }
             Action::EditPicture(target) => {
                 // Whatever was being waited for is not what is wanted now.
@@ -9356,6 +9446,7 @@ impl App {
                 }
                 self.pending.clear();
                 self.pending_view_once = false;
+                self.pending_hd = false;
                 self.forget_unstaged_pictures();
             }
             Action::PlayVoice { message, path } => self.play_voice(message, path),
@@ -10791,6 +10882,10 @@ impl App {
                     account.backend.send(Command::SetKeepChatsArchived(keep));
                 }
             }
+            Action::SetMediaQuality(quality) => {
+                self.settings.media_quality = quality;
+                self.mark_settings_dirty();
+            }
             Action::SetProxy(value) => {
                 let value = value.trim().to_owned();
                 if value == self.settings.proxy {
@@ -11040,6 +11135,25 @@ impl App {
                     }
                     self.status_paused = true;
                 }
+                if let Some(item) = self.current_status() {
+                    let key = Self::status_media_key(&item.id);
+                    match &item.content {
+                        Content::Video { media, .. } => {
+                            if let Some(path) = media.path.as_ref().filter(|path| path.is_file())
+                                && self.status_paused == self.video.is_active()
+                            {
+                                self.video.set_expanded(true);
+                                self.video.toggle(&key, path);
+                            }
+                        }
+                        Content::Audio { .. }
+                            if self.player.current() == Some(key.as_str()) =>
+                        {
+                            let _ = self.player.toggle_current();
+                        }
+                        _ => {}
+                    }
+                }
             }
             Action::CloseStatusViewer => {
                 self.stop_status_media();
@@ -11048,6 +11162,7 @@ impl App {
                 self.status_paused = false;
                 self.status_started = None;
                 self.status_elapsed = 0.0;
+                self.status_reply.clear();
             }
             Action::DownloadStatusMedia(id) => {
                 self.statuses_errors.remove(&id);
@@ -11072,6 +11187,21 @@ impl App {
                     .send(Command::SaveStatusMedia { id, suggested_name });
             }
             Action::RefreshStatuses => self.backend.send(Command::LoadStatuses),
+            Action::ReplyToStatus {
+                sender,
+                status_id,
+                text,
+            } => {
+                let trimmed = text.trim().to_owned();
+                if !trimmed.is_empty() {
+                    self.status_reply.clear();
+                    self.backend.send(Command::ReplyToStatus {
+                        sender,
+                        status_id,
+                        text: trimmed,
+                    });
+                }
+            }
         }
     }
 
@@ -11804,7 +11934,15 @@ impl App {
     /// Shows the playing video's frames, stops it once its chat is left, and
     /// hands a video it cannot decode to the system player.
     fn tick_video(&mut self, ctx: &egui::Context) {
-        if self.video.message().is_some() && self.video_chat != self.open_chat {
+        let is_status_video = self
+            .video
+            .message()
+            .is_some_and(|message| message.starts_with("status:"));
+        if is_status_video {
+            if self.page != Page::Statuses || self.status_contact.is_none() {
+                self.video.stop();
+            }
+        } else if self.video.message().is_some() && self.video_chat != self.open_chat {
             self.video.stop();
         }
         // The viewer shows the open chat's media, and leaves with it.
@@ -11820,9 +11958,9 @@ impl App {
             self.viewer_media_chat = None;
             self.viewer_media_state.clear();
         }
-        // Larger frames while the viewer shows the clip, the bubble's size
-        // otherwise. Only a clip on the viewer plays while it is open.
-        self.video.set_expanded(self.image_preview.is_some());
+        // Larger frames while the viewer shows the clip, or while playing a video status.
+        self.video
+            .set_expanded(self.image_preview.is_some() || is_status_video);
         if let Some(crate::video::Notice::Unsupported(path)) = self.video.poll(ctx) {
             self.toast(crate::i18n::gettext(
                 self.locale,
@@ -11841,7 +11979,12 @@ impl App {
             self.voice_clip_chat = None;
             self.voice_wanted = None;
             self.video_chat = None;
+            self.video.set_expanded(true);
             self.video.toggle(&message, &path);
+            self.status_paused = !self.video.is_active();
+            if !self.status_paused {
+                self.status_started = Some(Instant::now());
+            }
             return;
         }
         let Some(chat) = self.open_chat.clone() else {
@@ -14709,6 +14852,7 @@ mod tests {
                     height: 1,
                     rgba: vec![1, 2, 3, 4],
                     view_once: true,
+                    hd: false,
                     caption: Some(caption.into()),
                 }
             } else {
@@ -14716,6 +14860,7 @@ mod tests {
                     paths: vec!["Hidden account.pdf".into()],
                     documents: false,
                     view_once: false,
+                    hd: false,
                     caption: Some(caption.into()),
                 }
             };
@@ -23423,12 +23568,14 @@ mod tests {
                 height: 1,
                 rgba: vec![1, 2, 3, 4],
                 view_once: false,
+                hd: false,
                 caption: Some("Caption fixture".into()),
             },
             Unsent::Files {
                 paths: vec!["/fixture/a.pdf".into()],
                 documents: false,
                 view_once: false,
+                hd: false,
                 caption: None,
             },
             Unsent::Gif,
@@ -23538,6 +23685,7 @@ mod tests {
                     paths: vec!["photo.png".into()],
                     documents: false,
                     view_once: true,
+                    hd: false,
                     caption: Some("Caption fixture".into()),
                 },
                 Refusal::Offline,
@@ -23577,6 +23725,7 @@ mod tests {
                     paths: vec!["photo.png".into()],
                     documents: false,
                     view_once: true,
+                    hd: false,
                     caption: Some("Caption fixture".into()),
                 },
                 Refusal::Offline,
@@ -23774,6 +23923,7 @@ mod tests {
                     paths: vec!["/fixture/b.png".into()],
                     documents: true,
                     view_once: false,
+                    hd: false,
                     caption: None,
                 },
                 Refusal::Offline,
@@ -24243,6 +24393,7 @@ mod tests {
                 AttachmentDraft {
                     pending: Vec::new(),
                     view_once: false,
+                    hd: false,
                     quoting: Some(quote.clone()),
                 },
             );
@@ -28738,5 +28889,62 @@ mod app_lock_tests {
             app.image_preview.as_ref().and_then(|p| p.path()),
             Some(full.as_path())
         );
+    }
+
+    #[test]
+    fn status_reply_and_media_quality_actions_flow_into_commands() {
+        let mut app = app_with(settings(None));
+        let (backend, mut commands) = Backend::recording();
+        app.account_mut().backend = backend;
+        let ctx = egui::Context::default();
+
+        // Direct status reply clears input and dispatches Command::ReplyToStatus.
+        app.status_reply = "  ¡Qué bueno!  ".to_owned();
+        app.apply(
+            Action::ReplyToStatus {
+                sender: "2000@s.whatsapp.net".into(),
+                status_id: "st-1".into(),
+                text: app.status_reply.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.status_reply.is_empty());
+        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+            c,
+            Command::ReplyToStatus { sender, status_id, text }
+                if sender == "2000@s.whatsapp.net" && status_id == "st-1" && text == "¡Qué bueno!"
+        )));
+
+        // Upload quality defaults to Standard (SD) and obeys settings + per-batch toggles.
+        let chat = "2000@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Ana".into()));
+        app.open_chat(chat.into());
+        assert_eq!(app.settings.media_quality, crate::settings::MediaQuality::Standard);
+
+        app.apply(
+            Action::SetMediaQuality(crate::settings::MediaQuality::Hd),
+            &ctx,
+        );
+        assert_eq!(app.settings.media_quality, crate::settings::MediaQuality::Hd);
+        app.stage(Pending::File("clip.mp4".into()));
+        assert!(app.pending_supports_quality());
+        assert!(app.pending_hd);
+
+        app.apply(Action::SetPendingHd(false), &ctx);
+        assert!(!app.pending_hd);
+        app.send_pending(app.account().id.clone(), chat.into(), String::new(), vec![]);
+        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+            c,
+            Command::SendFiles { hd: false, .. }
+        )));
+
+        // Staging again resets to settings default (HD) and dispatches hd: true.
+        app.stage(Pending::File("photo.jpg".into()));
+        assert!(app.pending_hd);
+        app.send_pending(app.account().id.clone(), chat.into(), String::new(), vec![]);
+        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+            c,
+            Command::SendFiles { hd: true, .. }
+        )));
     }
 }

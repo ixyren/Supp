@@ -4872,5 +4872,32 @@ msgstr "Siguiente estado"
 msgid "No profile photo"
 msgstr "Sin foto de perfil"
 
+msgid "Reply to status..."
+msgstr "Responder al estado..."
 
+msgid "Reply sent"
+msgstr "Respuesta enviada"
 
+msgid "That status is no longer available"
+msgstr "Ese estado ya no está disponible"
+
+msgid "Could not send reply"
+msgstr "No se pudo enviar la respuesta"
+
+msgid "Upload quality"
+msgstr "Calidad de envío"
+
+msgid "Choose whether sent photos and videos default to Standard (SD) or HD quality."
+msgstr "Elige si las fotos y videos que envías usan calidad estándar (SD) o HD de forma predeterminada."
+
+msgid "Standard (SD)"
+msgstr "Estándar (SD)"
+
+msgid "HD"
+msgstr "HD"
+
+msgid "Switch to Standard quality (SD)"
+msgstr "Cambiar a calidad estándar (SD)"
+
+msgid "Switch to HD quality"
+msgstr "Cambiar a calidad HD"

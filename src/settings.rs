@@ -120,6 +120,32 @@ impl EmojiStyle {
     }
 }
 
+/// Default upload quality for sent photos and videos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaQuality {
+    /// Compressed upload (~1600 px photos, compact video) for faster sending.
+    #[default]
+    Standard,
+    /// High definition upload preserving full resolution (up to 4096 px photos, original video).
+    Hd,
+}
+
+impl MediaQuality {
+    pub const ALL: [Self; 2] = [Self::Standard, Self::Hd];
+
+    pub fn is_hd(self) -> bool {
+        matches!(self, Self::Hd)
+    }
+
+    pub fn label<'a>(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::Standard => crate::i18n::gettext(locale, "Standard (SD)"),
+            Self::Hd => crate::i18n::gettext(locale, "HD"),
+        }
+    }
+}
+
 /// Background colours offered by WhatsApp's wallpaper picker, after the
 /// active theme's own chat colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +619,9 @@ pub struct Settings {
     /// Download attachments when they enter view instead of on click.
     #[serde(alias = "auto_download_images")]
     pub auto_download: bool,
+    /// Default quality for outgoing photos and videos (`standard` or `hd`).
+    #[serde(default)]
+    pub media_quality: MediaQuality,
     /// Show the default doodle wallpaper behind conversations.
     pub show_wallpaper: bool,
     /// Colour selected in the wallpaper picker.
@@ -720,6 +749,7 @@ impl Default for Settings {
             send_read_receipts: true,
             send_typing: true,
             auto_download: true,
+            media_quality: MediaQuality::Standard,
             show_wallpaper: true,
             wallpaper_color: WallpaperColor::Theme,
             dark_wallpaper_color: WallpaperColor::Theme,

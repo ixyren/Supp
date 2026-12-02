@@ -291,6 +291,9 @@ fn tile(
 /// Large selected file, below the chat header and above its existing caption field.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
+    let locale = app.locale;
+    let supports_quality = app.pending_supports_quality();
+    let is_hd = app.pending_hd;
     let selected = selected(app, ui.ctx());
     let Some(item) = app.pending.get_mut(selected) else {
         return;
@@ -300,6 +303,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let name = file_name(&item.item);
     let mut edit = false;
     let mut close = false;
+    let mut toggle_hd = false;
     ui.painter()
         .rect_filled(ui.available_rect_before_wrap(), 0.0, palette.surface);
     ui.add_space(6.0);
@@ -312,7 +316,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 20.0,
                 palette.secondary,
                 palette.text,
-                &crate::i18n::gettext(app.locale, "Discard attachments"),
+                &crate::i18n::gettext(locale, "Discard attachments"),
             )
             .tab_stop(Stop::ReviewClose)
             .clicked();
@@ -323,10 +327,41 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     20.0,
                     palette.secondary,
                     palette.text,
-                    &crate::i18n::gettext(app.locale, "Edit picture"),
+                    &crate::i18n::gettext(locale, "Edit picture"),
                 )
                 .tab_stop(Stop::ReviewEdit)
                 .clicked();
+            }
+            if supports_quality {
+                let (label, tip, fill, fg) = if is_hd {
+                    (
+                        "HD",
+                        "Switch to Standard quality (SD)",
+                        palette.accent,
+                        egui::Color32::WHITE,
+                    )
+                } else {
+                    (
+                        "SD",
+                        "Switch to HD quality",
+                        palette.surface_active,
+                        palette.text,
+                    )
+                };
+                toggle_hd = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(label)
+                                .font(theme::semibold(11.5))
+                                .color(fg),
+                        )
+                        .fill(fill)
+                        .corner_radius(egui::CornerRadius::same(11))
+                        .min_size(vec2(34.0, 22.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(crate::i18n::gettext(locale, tip))
+                    .clicked();
             }
         });
     });
@@ -365,6 +400,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 body.label(egui::RichText::new(crate::util::bytes(size)).color(palette.secondary));
             }
         }
+    }
+    if toggle_hd {
+        app.actions.push(Action::SetPendingHd(!is_hd));
     }
     if edit {
         app.actions.push(Action::EditPicture(target));

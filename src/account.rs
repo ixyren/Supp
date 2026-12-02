@@ -172,6 +172,8 @@ pub struct Account {
     pub status_started: Option<Instant>,
     /// Accumulated elapsed seconds for the current status before pause.
     pub status_elapsed: f32,
+    /// Draft text for replying directly to the active status update.
+    pub status_reply: String,
 }
 
 impl Account {
@@ -294,6 +296,7 @@ impl Account {
             status_paused: false,
             status_started: None,
             status_elapsed: 0.0,
+            status_reply: String::new(),
         }
     }
 

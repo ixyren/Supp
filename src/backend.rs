@@ -480,6 +480,8 @@ pub enum Command {
         documents: bool,
         /// Sends the one supported photo as a WhatsApp view-once message.
         view_once: bool,
+        /// Sends photos and videos in HD instead of compressed SD.
+        hd: bool,
         caption: Option<String>,
         mentions: Vec<String>,
         /// The message the first file replies to.
@@ -493,6 +495,8 @@ pub enum Command {
         rgba: Vec<u8>,
         /// Sends this pasted picture as a WhatsApp view-once message.
         view_once: bool,
+        /// Sends this pasted picture in HD instead of compressed SD.
+        hd: bool,
         caption: Option<String>,
         mentions: Vec<String>,
         quoting: Option<crate::model::ReplyTarget>,
@@ -1232,6 +1236,12 @@ pub enum Command {
         path: PathBuf,
         save_as: Option<String>,
     },
+    /// Replies directly to a contact's status update (`status@broadcast`).
+    ReplyToStatus {
+        sender: ChatId,
+        status_id: String,
+        text: String,
+    },
 }
 
 #[derive(Debug)]
@@ -1805,6 +1815,7 @@ pub enum Unsent {
         paths: Vec<PathBuf>,
         documents: bool,
         view_once: bool,
+        hd: bool,
         caption: Option<String>,
     },
     Image {
@@ -1812,6 +1823,7 @@ pub enum Unsent {
         height: u32,
         rgba: Vec<u8>,
         view_once: bool,
+        hd: bool,
         caption: Option<String>,
     },
     Sticker,

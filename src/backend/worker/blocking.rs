@@ -148,6 +148,7 @@ impl Worker {
                 paths,
                 documents,
                 view_once,
+                hd,
                 caption,
                 quoting,
                 ..
@@ -158,6 +159,7 @@ impl Worker {
                     paths,
                     documents,
                     view_once,
+                    hd,
                     caption,
                 },
             ),
@@ -167,6 +169,7 @@ impl Worker {
                 height,
                 rgba,
                 view_once,
+                hd,
                 caption,
                 quoting,
                 ..
@@ -178,6 +181,7 @@ impl Worker {
                     height,
                     rgba,
                     view_once,
+                    hd,
                     caption,
                 },
             ),

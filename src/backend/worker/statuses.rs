@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use whatsapp_rust::prelude::{Jid, MessageExt, wa};
+use whatsapp_rust::prelude::{Jid, MessageBuilderExt, MessageExt, wa};
 use whatsapp_rust::types::message::MessageInfo;
 use whatsapp_rust::wacore::download::Downloadable;
 use whatsapp_rust::waproto::buffa::Message as _;
@@ -12,9 +12,9 @@ use whatsapp_rust::waproto::buffa::Message as _;
 use super::{
     ATTACHMENT_DOWNLOAD_LIMIT, ATTACHMENT_LIMIT_ERROR, Command, Event, Worker,
     attachment_deadline, attachment_is_too_large, classify, download_attachment, media_path,
-    seconds, thumbnail_of, with_attachment_deadline,
+    outgoing_text, seconds, send_outgoing, silence_everyone, thumbnail_of, with_attachment_deadline,
 };
-use crate::model::{Content, STATUS_TTL_SECS, StatusItem};
+use crate::model::{ChatId, Content, Delivery, Message, Quoted, STATUS_TTL_SECS, StatusItem};
 
 /// Parsed WhatsApp status from `HistorySync.status_v3_messages`.
 pub(super) struct ParsedStatus {
@@ -379,6 +379,108 @@ impl Worker {
             save_status_file_dialog(path, name, self.events.clone(), self.waker.clone());
         }
     }
+
+    pub(super) fn reply_to_status(&mut self, sender: ChatId, status_id: String, text: String) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let chat = self.canonical_str(&sender);
+        if chat.is_empty() || self.blocklist.contains(&chat) {
+            self.emit(Event::Error("Could not send reply".to_owned()));
+            return;
+        }
+        let (Some(client), Some(jid)) = (self.connected_client(), Self::jid_of(&chat)) else {
+            self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
+            return;
+        };
+        let Ok(Some(status)) = self.archive.status(&status_id) else {
+            self.emit(Event::Error("That status is no longer available".to_owned()));
+            return;
+        };
+        let raw = self.archive.status_raw(&status_id).ok().flatten();
+        let Some((context, shown)) = build_status_reply_context(
+            &status,
+            raw.as_deref(),
+            &jid,
+            self.name_for(&status.sender),
+        ) else {
+            self.emit(Event::Error("Could not send reply".to_owned()));
+            return;
+        };
+        self.ensure_chat(&chat, status.sender_name.as_deref());
+        let mut message = outgoing_text(trimmed.clone(), Some(context), &[]);
+        let expiration = self.apply_ephemeral(&chat, &mut message);
+        let id = client.generate_message_id().into_string();
+        let row = Message {
+            id: id.clone(),
+            chat: chat.clone(),
+            sender: self.me(),
+            sender_name: None,
+            from_me: true,
+            timestamp: crate::util::now(),
+            content: Content::Text {
+                text: trimmed,
+                preview: None,
+            },
+            status: Delivery::Pending,
+            delivered_at: None,
+            read_at: None,
+            quoted: Some(shown),
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        self.store_message(row, Some(message.encode_to_vec()), None);
+        tokio::spawn(send_outgoing(
+            client,
+            self.commands.clone(),
+            chat,
+            jid,
+            id,
+            message,
+            expiration,
+            None,
+        ));
+        self.emit(Event::Info("Reply sent".to_owned()));
+    }
+}
+
+pub(super) fn build_status_reply_context(
+    status: &StatusItem,
+    raw: Option<&[u8]>,
+    target_jid: &Jid,
+    known_sender_name: Option<String>,
+) -> Option<(wa::ContextInfo, Quoted)> {
+    let sender_jid = Worker::jid_of(&status.sender).or_else(|| Some(target_jid.clone()))?;
+    let original = raw
+        .and_then(|bytes| wa::Message::decode_from_slice(bytes).ok())
+        .unwrap_or_else(|| wa::Message::text(status.content.summary()));
+    let mut context = whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
+        status.id.clone(),
+        &sender_jid,
+        &Jid::status_broadcast(),
+        target_jid,
+        &original,
+    );
+    silence_everyone(&mut context);
+    let shown = Quoted {
+        id: status.id.clone(),
+        sender: status.sender.clone(),
+        sender_name: if status.from_me {
+            Some("You".to_owned())
+        } else {
+            status.sender_name.clone().or(known_sender_name)
+        },
+        labelled: Some(status.content.labelled()),
+        summary: status.content.summary(),
+        chat: Some("status@broadcast".to_owned()),
+        mentions: Vec::new(),
+    };
+    Some((context, shown))
 }
 
 #[cfg(test)]
@@ -501,5 +603,43 @@ mod tests {
         assert_eq!(parsed[0].id, "hist-st-1");
         assert_eq!(parsed[0].sender.as_deref(), Some("15550003333@s.whatsapp.net"));
         assert_eq!(parsed[0].thumbnail.as_deref(), Some([7u8, 8, 9].as_slice()));
+    }
+
+    #[test]
+    fn build_status_reply_context_quotes_status_broadcast_into_direct_chat() {
+        let sender = "15550004444@s.whatsapp.net";
+        let status = StatusItem {
+            id: "st-reply-target".to_owned(),
+            sender: sender.to_owned(),
+            sender_name: Some("Clara".to_owned()),
+            from_me: false,
+            timestamp: 1_700_000_000,
+            content: Content::text("Hola estado"),
+            background_argb: None,
+            thumbnail: None,
+            viewed: true,
+        };
+        let mut original = wa::Message::default();
+        original.conversation = Some("Hola estado".to_owned());
+        let raw = original.encode_to_vec();
+        let target_jid: Jid = sender.parse().unwrap();
+
+        let (context, shown) =
+            build_status_reply_context(&status, Some(&raw), &target_jid, Some("Clara".to_owned()))
+                .expect("status reply context");
+
+        assert_eq!(context.stanza_id.as_deref(), Some("st-reply-target"));
+        assert_eq!(context.remote_jid.as_deref(), Some("status@broadcast"));
+        assert_eq!(context.participant.as_deref(), Some(sender));
+        assert_eq!(
+            context
+                .quoted_message
+                .as_option()
+                .and_then(|msg| msg.conversation.as_deref()),
+            Some("Hola estado")
+        );
+        assert_eq!(shown.chat.as_deref(), Some("status@broadcast"));
+        assert_eq!(shown.id, "st-reply-target");
+        assert_eq!(shown.sender_name.as_deref(), Some("Clara"));
     }
 }

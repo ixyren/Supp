@@ -3544,6 +3544,8 @@ pub enum Action {
     SetDownloadFolder(Option<PathBuf>),
     /// Keeps archived chats archived when a new message comes, or not.
     SetKeepChatsArchived(bool),
+    /// Saves the default upload quality for sent photos and videos.
+    SetMediaQuality(crate::settings::MediaQuality),
     /// Saves the proxy setting and reconnects. Empty follows the environment.
     SetProxy(String),
     /// Plays a notification sound once, as a preview.
@@ -3612,6 +3614,8 @@ pub enum Action {
     RemovePending(usize),
     /// Sends the one eligible staged photo as a WhatsApp view-once message.
     SetPendingViewOnce(bool),
+    /// Toggles HD upload quality for staged photos and videos.
+    SetPendingHd(bool),
     /// Opens the cropper on a staged picture.
     EditPicture(crate::app::AttachmentId),
     /// Keeps the crop and the turn, replacing the staged picture.
@@ -3645,6 +3649,12 @@ pub enum Action {
     },
     /// Reloads non-expired statuses from the local archive.
     RefreshStatuses,
+    /// Sends a direct-chat reply quoting the specified status update.
+    ReplyToStatus {
+        sender: ChatId,
+        status_id: String,
+        text: String,
+    },
 }
 
 #[cfg(test)]

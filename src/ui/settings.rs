@@ -448,6 +448,34 @@ fn sections(app: &App) -> Vec<Section> {
         ),
         |settings| &mut settings.auto_download,
     );
+    chats.row(
+        translated(locale, "Upload quality"),
+        translated(
+            locale,
+            "Choose whether sent photos and videos default to Standard (SD) or HD quality.",
+        ),
+        |ui, app| {
+            let palette = app.palette;
+            let locale = app.locale;
+            let selected = app.settings.media_quality;
+            let response = egui::ComboBox::from_id_salt("media_quality")
+                .selected_text(selected.label(locale))
+                .width(180.0_f32.min(ui.available_width()))
+                .show_ui(ui, |ui| {
+                    for quality in crate::settings::MediaQuality::ALL {
+                        if theme_option(
+                            ui,
+                            &palette,
+                            quality.label(locale).as_ref(),
+                            quality == selected,
+                        ) {
+                            app.actions.push(Action::SetMediaQuality(quality));
+                        }
+                    }
+                });
+            theme::reveal_focus(&response.response);
+        },
+    );
     chats.account_toggle(
         translated(locale, "Fetch older history"),
         translated(

@@ -1479,6 +1479,7 @@ struct EditGenerations {
 struct FileSendOptions {
     documents: bool,
     view_once: bool,
+    hd: bool,
 }
 
 /// What a server ack settles.
@@ -7795,6 +7796,7 @@ impl Worker {
                 paths,
                 documents,
                 view_once,
+                hd,
                 caption,
                 mentions,
                 quoting,
@@ -7805,6 +7807,7 @@ impl Worker {
                     FileSendOptions {
                         documents,
                         view_once,
+                        hd,
                     },
                     caption,
                     mentions,
@@ -7817,11 +7820,12 @@ impl Worker {
                 height,
                 rgba,
                 view_once,
+                hd,
                 caption,
                 mentions,
                 quoting,
             } => self.send_pasted_image(
-                chat, width, height, rgba, view_once, caption, mentions, quoting,
+                chat, width, height, rgba, view_once, hd, caption, mentions, quoting,
             ),
             Command::Outbound {
                 chat,
@@ -8700,6 +8704,11 @@ impl Worker {
             Command::StatusMediaDownloaded { id, path, save_as } => {
                 self.status_media_downloaded(id, path, save_as)
             }
+            Command::ReplyToStatus {
+                sender,
+                status_id,
+                text,
+            } => self.reply_to_status(sender, status_id, text),
             Command::GifResults {
                 query,
                 offset,
@@ -11804,11 +11813,13 @@ impl Worker {
         let FileSendOptions {
             documents,
             view_once,
+            hd,
         } = options;
         let unsent = |paths, caption| Unsent::Files {
             paths,
             documents,
             view_once,
+            hd,
             caption,
         };
         if view_once
@@ -11898,6 +11909,7 @@ impl Worker {
                             &mime,
                             file_name.as_deref(),
                             false,
+                            hd,
                             Some(&uploading),
                         )
                         .await?
@@ -11953,6 +11965,7 @@ impl Worker {
         height: u32,
         rgba: Vec<u8>,
         view_once: bool,
+        hd: bool,
         caption: Option<String>,
         mentions: Vec<String>,
         quoting: Option<crate::model::ReplyTarget>,
@@ -11962,6 +11975,7 @@ impl Worker {
             height,
             rgba,
             view_once,
+            hd,
             caption,
         };
         let quote = match self.quote_target(&chat, quoting.as_ref()) {
@@ -11999,7 +12013,12 @@ impl Worker {
                 let encoded = tokio::task::spawn_blocking(move || {
                     let image = image::RgbaImage::from_raw(width, height, rgba)
                         .ok_or_else(|| "Clipboard image data is invalid".to_owned())?;
-                    encode_jpeg(&image::DynamicImage::ImageRgba8(image), 88)
+                    let resized = resize_image_for_quality(
+                        image::DynamicImage::ImageRgba8(image),
+                        hd,
+                    );
+                    let quality = if hd { 92 } else { 80 };
+                    encode_jpeg(&resized, quality)
                 })
                 .await
                 .map_err(|error| error.to_string())??;
@@ -12009,6 +12028,7 @@ impl Worker {
                     "image/jpeg",
                     None,
                     false,
+                    true,
                     Some(&uploading),
                 )
                 .await?;
@@ -12495,7 +12515,7 @@ impl Worker {
                 .await
                 .map_err(|error| error.to_string())??;
                 let mut prepared =
-                    prepare_media(&client, bytes, "video/mp4", None, true, None).await?;
+                    prepare_media(&client, bytes, "video/mp4", None, true, true, None).await?;
                 if let Content::Video { media, .. } = &mut prepared.content {
                     media.width = Some(gif.width);
                     media.height = Some(gif.height);
@@ -14250,6 +14270,110 @@ fn whatsapp_video_mime(mime: &str) -> bool {
     mime == "video/mp4"
 }
 
+fn resize_image_for_quality(decoded: image::DynamicImage, hd: bool) -> image::DynamicImage {
+    let max_side = if hd { 4096 } else { 1600 };
+    if decoded.width().max(decoded.height()) <= max_side {
+        return decoded;
+    }
+    let filter = if hd {
+        image::imageops::FilterType::Lanczos3
+    } else {
+        image::imageops::FilterType::Triangle
+    };
+    decoded.resize(max_side, max_side, filter)
+}
+
+pub(super) struct PreparedPhoto {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub thumbnail: Option<Vec<u8>>,
+}
+
+/// Encodes an image and generates its thumbnail respecting SD vs HD quality.
+pub(super) fn prepare_photo_jpeg(
+    bytes: &[u8],
+    mime: &str,
+    hd: bool,
+) -> Result<PreparedPhoto, String> {
+    let decoded = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
+    let max_orig = decoded.width().max(decoded.height());
+    let keep_original = mime == "image/jpeg"
+        && ((hd && max_orig <= 4096) || (!hd && max_orig <= 1600 && bytes.len() <= 300_000));
+    let (jpeg, width, height, thumbnail_source) = if keep_original {
+        let (w, h) = (decoded.width(), decoded.height());
+        (bytes.to_vec(), w, h, decoded)
+    } else {
+        let scaled = resize_image_for_quality(decoded, hd);
+        let quality = if hd { 92 } else { 80 };
+        let encoded = encode_jpeg(&scaled, quality)?;
+        let (w, h) = (scaled.width(), scaled.height());
+        (encoded, w, h, scaled)
+    };
+    let thumbnail = thumbnail_jpeg(&thumbnail_source);
+    Ok(PreparedPhoto {
+        jpeg,
+        width,
+        height,
+        thumbnail,
+    })
+}
+
+async fn maybe_transcode_video_sd(bytes: Vec<u8>) -> Vec<u8> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+
+        let Ok(dir) = tempfile::Builder::new().prefix("supp-sd-").tempdir() else {
+            return bytes;
+        };
+        let input = dir.path().join("in.mp4");
+        let output = dir.path().join("out.mp4");
+        if std::fs::write(&input, &bytes).is_err() {
+            return bytes;
+        }
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-y", "-i"])
+            .arg(&input)
+            .args([
+                "-vf",
+                "scale='min(854,iw)':'min(854,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "28",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&output)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let Ok(status) = cmd.status() else {
+            return bytes;
+        };
+        if !status.success() {
+            return bytes;
+        }
+        match std::fs::read(&output) {
+            Ok(compressed) if !compressed.is_empty() && compressed.len() < bytes.len() => {
+                compressed
+            }
+            _ => bytes,
+        }
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Uploads a file and builds its message. Images are encoded as JPEG.
 async fn prepare_media(
     client: &Client,
@@ -14257,6 +14381,7 @@ async fn prepare_media(
     mime: &str,
     file_name: Option<&str>,
     gif: bool,
+    hd: bool,
     uploading: Option<&Uploading>,
 ) -> Result<Prepared, String> {
     let is_picture = matches!(
@@ -14264,19 +14389,17 @@ async fn prepare_media(
         "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
     );
     if is_picture {
-        let decoded = tokio::task::spawn_blocking({
-            let bytes = bytes.clone();
-            move || image::load_from_memory(&bytes).map_err(|error| error.to_string())
+        let PreparedPhoto {
+            jpeg,
+            width,
+            height,
+            thumbnail,
+        } = tokio::task::spawn_blocking({
+            let mime = mime.to_owned();
+            move || prepare_photo_jpeg(&bytes, &mime, hd)
         })
         .await
         .map_err(|error| error.to_string())??;
-        let (width, height) = (decoded.width(), decoded.height());
-        let jpeg = if mime == "image/jpeg" {
-            bytes
-        } else {
-            encode_jpeg(&decoded, 88)?
-        };
-        let thumbnail = thumbnail_jpeg(&decoded);
         let upload = upload_media(client, jpeg.clone(), MediaType::Image, uploading).await?;
         let mut message = image_message(upload, {
             let mut options = ImageOptions::default().with_mimetype("image/jpeg");
@@ -14308,6 +14431,12 @@ async fn prepare_media(
     let size = bytes.len() as u64;
     let mime_owned = mime.to_owned();
     if whatsapp_video_mime(mime) {
+        let bytes = if hd {
+            bytes
+        } else {
+            maybe_transcode_video_sd(bytes).await
+        };
+        let size = bytes.len() as u64;
         // The picture, size, and length phones show before downloading it.
         // Reading a second of frames takes a moment, so off the runtime.
         let poster = {
@@ -25515,6 +25644,7 @@ mod receipt_tests {
                     paths: paths.clone(),
                     documents,
                     view_once: true,
+                    hd: false,
                     caption: caption.clone(),
                     mentions: vec![],
                     quoting: None,
@@ -25528,6 +25658,7 @@ mod receipt_tests {
                 paths,
                 documents,
                 view_once: true,
+                hd: false,
                 caption,
             };
             assert!(matches!(refused.as_slice(),
@@ -25541,6 +25672,7 @@ mod receipt_tests {
                 height: 1,
                 rgba: vec![255; 4],
                 view_once: true,
+                hd: false,
                 caption: Some("Pasted fixture".into()),
                 mentions: vec![],
                 quoting: None,
@@ -25589,6 +25721,7 @@ mod receipt_tests {
                     paths: vec!["/fixture/a.pdf".into(), "/fixture/b.png".into()],
                     documents: false,
                     view_once: false,
+                    hd: false,
                     caption: Some("Caption fixture".into()),
                     mentions: Vec::new(),
                     quoting: quoting.clone(),
@@ -25597,6 +25730,7 @@ mod receipt_tests {
                     paths: vec!["/fixture/a.pdf".into(), "/fixture/b.png".into()],
                     documents: false,
                     view_once: false,
+                    hd: false,
                     caption: Some("Caption fixture".into()),
                 },
             ),
@@ -25606,6 +25740,7 @@ mod receipt_tests {
                     paths: vec!["/fixture/c.png".into()],
                     documents: true,
                     view_once: false,
+                    hd: false,
                     caption: None,
                     mentions: Vec::new(),
                     quoting: quoting.clone(),
@@ -25614,6 +25749,7 @@ mod receipt_tests {
                     paths: vec!["/fixture/c.png".into()],
                     documents: true,
                     view_once: false,
+                    hd: false,
                     caption: None,
                 },
             ),
@@ -25624,6 +25760,7 @@ mod receipt_tests {
                     height: 1,
                     rgba: vec![1, 2, 3, 4],
                     view_once: false,
+                    hd: false,
                     caption: Some("Picture fixture".into()),
                     mentions: Vec::new(),
                     quoting: quoting.clone(),
@@ -25633,6 +25770,7 @@ mod receipt_tests {
                     height: 1,
                     rgba: vec![1, 2, 3, 4],
                     view_once: false,
+                    hd: false,
                     caption: Some("Picture fixture".into()),
                 },
             ),
@@ -29086,5 +29224,28 @@ mod lottie_sticker_tests {
                 ..
             }) if track.mime == "audio/mpeg" && track.size == 4321
         ));
+    }
+
+    #[test]
+    fn prepare_photo_jpeg_respects_sd_vs_hd_quality() {
+        let mut png = Vec::new();
+        let big = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2400,
+            1200,
+            image::Rgb([40, 120, 210]),
+        ));
+        big.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png encode");
+
+        let sd = prepare_photo_jpeg(&png, "image/png", false).expect("sd encode");
+        assert_eq!((sd.width, sd.height), (1600, 800));
+        let sd_decoded = image::load_from_memory(&sd.jpeg).unwrap();
+        assert_eq!((sd_decoded.width(), sd_decoded.height()), (1600, 800));
+
+        let hd = prepare_photo_jpeg(&png, "image/png", true).expect("hd encode");
+        assert_eq!((hd.width, hd.height), (2400, 1200));
+        let hd_decoded = image::load_from_memory(&hd.jpeg).unwrap();
+        assert_eq!((hd_decoded.width(), hd_decoded.height()), (2400, 1200));
+        assert!(hd.jpeg.len() >= sd.jpeg.len());
     }
 }
