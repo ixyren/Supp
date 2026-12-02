@@ -3263,6 +3263,10 @@ impl App {
                 continue;
             }
             let unviewed_count = items.iter().filter(|item| !item.from_me && !item.viewed).count();
+            let stayed_recent = self.status_contact.is_some()
+                && items
+                    .iter()
+                    .any(|item| !item.from_me && self.status_session_viewed.contains(&item.id));
             let latest_timestamp = items.last().map_or(0, |item| item.timestamp);
             let group = StatusGroup {
                 sender,
@@ -3274,7 +3278,7 @@ impl App {
             };
             if from_me {
                 mine = Some(group);
-            } else if unviewed_count > 0 {
+            } else if unviewed_count > 0 || stayed_recent {
                 recent.push(group);
             } else {
                 viewed.push(group);
@@ -3328,6 +3332,17 @@ impl App {
         }
     }
 
+    fn close_status_viewer(&mut self) {
+        self.stop_status_media();
+        self.status_contact = None;
+        self.status_index = 0;
+        self.status_paused = false;
+        self.status_started = None;
+        self.status_elapsed = 0.0;
+        self.status_reply.clear();
+        self.status_session_viewed.clear();
+    }
+
     fn activate_status(&mut self, sender: ChatId, index: usize) {
         self.stop_status_media();
         self.player.stop();
@@ -3344,11 +3359,7 @@ impl App {
             .cloned()
             .collect();
         if items.is_empty() {
-            self.status_contact = None;
-            self.status_index = 0;
-            self.status_paused = false;
-            self.status_started = None;
-            self.status_elapsed = 0.0;
+            self.close_status_viewer();
             return;
         }
         let clamped = index.min(items.len() - 1);
@@ -3371,6 +3382,9 @@ impl App {
         if !target.viewed {
             if let Some(known) = self.statuses.iter_mut().find(|item| item.id == target.id) {
                 known.viewed = true;
+            }
+            if !target.from_me {
+                self.status_session_viewed.insert(target.id.clone());
             }
             self.backend.send(Command::MarkStatusViewed {
                 id: target.id.clone(),
@@ -3399,8 +3413,7 @@ impl App {
             .iter()
             .position(|group| group.sender == current_sender)
         else {
-            self.stop_status_media();
-            self.status_contact = None;
+            self.close_status_viewer();
             return;
         };
         let len = groups[group_pos].items.len();
@@ -3416,12 +3429,7 @@ impl App {
                     .unwrap_or(0);
                 self.activate_status(next.sender.clone(), start);
             } else {
-                self.stop_status_media();
-                self.status_contact = None;
-                self.status_index = 0;
-                self.status_started = None;
-                self.status_elapsed = 0.0;
-                self.status_paused = false;
+                self.close_status_viewer();
             }
         } else if delta < 0 {
             if self.status_index > 0 {
@@ -5622,9 +5630,7 @@ impl App {
                         .filter(|item| item.sender == contact)
                         .count();
                     if count == 0 {
-                        self.stop_status_media();
-                        self.status_contact = None;
-                        self.status_index = 0;
+                        self.close_status_viewer();
                     } else if self.status_index >= count {
                         self.status_index = count - 1;
                     }
@@ -5672,8 +5678,7 @@ impl App {
                             .filter(|item| item.sender == contact)
                             .count();
                         if count == 0 {
-                            self.status_contact = None;
-                            self.status_index = 0;
+                            self.close_status_viewer();
                         } else {
                             self.status_index = self.status_index.min(count - 1);
                             self.activate_status(contact, self.status_index);
@@ -8252,7 +8257,7 @@ impl App {
                     self.voice_clip_chat = None;
                     self.voice_wanted = None;
                 } else if self.page == Page::Statuses {
-                    self.stop_status_media();
+                    self.close_status_viewer();
                 }
                 // Typed passwords do not wait in a form nobody sees.
                 if page != Page::Settings && !self.app_lock.checking() {
@@ -11156,13 +11161,7 @@ impl App {
                 }
             }
             Action::CloseStatusViewer => {
-                self.stop_status_media();
-                self.status_contact = None;
-                self.status_index = 0;
-                self.status_paused = false;
-                self.status_started = None;
-                self.status_elapsed = 0.0;
-                self.status_reply.clear();
+                self.close_status_viewer();
             }
             Action::DownloadStatusMedia(id) => {
                 self.statuses_errors.remove(&id);
@@ -28843,9 +28842,96 @@ mod app_lock_tests {
         app.apply(Action::StepStatus(1), &ctx);
         assert_eq!(app.status_index, 1);
         assert_eq!(app.unviewed_status_contacts(), 0);
+        // Contact stays in Recent while the viewer stays open, moving to Viewed upon exit.
+        let (_mine, recent, viewed) = app.status_groups();
+        assert_eq!(recent.len(), 1);
+        assert!(viewed.is_empty());
+
+        app.apply(Action::CloseStatusViewer, &ctx);
         let (_mine, recent, viewed) = app.status_groups();
         assert!(recent.is_empty());
         assert_eq!(viewed.len(), 1);
+    }
+
+    #[test]
+    fn stepping_right_advances_across_all_recent_contacts_and_moves_to_viewed_on_exit() {
+        let mut app = app_with(settings(None));
+        let (backend, _commands) = Backend::recording();
+        app.account_mut().backend = backend;
+        let ctx = egui::Context::default();
+        let now = crate::util::now();
+        app.chats.push(Chat::new("ana@s.whatsapp.net".into(), "Ana".into()));
+        app.chats.push(Chat::new("luis@s.whatsapp.net".into(), "Luis".into()));
+        app.chats.push(Chat::new("carlos@s.whatsapp.net".into(), "Carlos".into()));
+        app.chats.push(Chat::new("pedro@s.whatsapp.net".into(), "Pedro".into()));
+
+        app.apply_backend_event(
+            Event::Statuses(vec![
+                StatusItem {
+                    id: "st-ana".into(),
+                    sender: "ana@s.whatsapp.net".into(),
+                    sender_name: Some("Ana".into()),
+                    from_me: false,
+                    timestamp: now - 10,
+                    content: Content::text("1"),
+                    background_argb: None,
+                    thumbnail: None,
+                    viewed: false,
+                },
+                StatusItem {
+                    id: "st-luis".into(),
+                    sender: "luis@s.whatsapp.net".into(),
+                    sender_name: Some("Luis".into()),
+                    from_me: false,
+                    timestamp: now - 20,
+                    content: Content::text("2"),
+                    background_argb: None,
+                    thumbnail: None,
+                    viewed: false,
+                },
+                StatusItem {
+                    id: "st-carlos".into(),
+                    sender: "carlos@s.whatsapp.net".into(),
+                    sender_name: Some("Carlos".into()),
+                    from_me: false,
+                    timestamp: now - 30,
+                    content: Content::text("3"),
+                    background_argb: None,
+                    thumbnail: None,
+                    viewed: false,
+                },
+                StatusItem {
+                    id: "st-pedro".into(),
+                    sender: "pedro@s.whatsapp.net".into(),
+                    sender_name: Some("Pedro".into()),
+                    from_me: false,
+                    timestamp: now - 40,
+                    content: Content::text("4"),
+                    background_argb: None,
+                    thumbnail: None,
+                    viewed: true,
+                },
+            ]),
+            true,
+        );
+
+        app.apply(Action::Open(Page::Statuses), &ctx);
+        app.apply(Action::SelectStatusContact("ana@s.whatsapp.net".into()), &ctx);
+        assert_eq!(app.status_contact.as_deref(), Some("ana@s.whatsapp.net"));
+
+        app.apply(Action::StepStatus(1), &ctx);
+        assert_eq!(app.status_contact.as_deref(), Some("luis@s.whatsapp.net"));
+        app.apply(Action::StepStatus(1), &ctx);
+        assert_eq!(app.status_contact.as_deref(), Some("carlos@s.whatsapp.net"));
+        app.apply(Action::StepStatus(1), &ctx);
+        assert_eq!(app.status_contact.as_deref(), Some("pedro@s.whatsapp.net"));
+
+        // Stepping past the last contact closes the viewer and moves newly viewed contacts to Viewed.
+        app.apply(Action::StepStatus(1), &ctx);
+        assert!(app.status_contact.is_none());
+        let (_mine, recent, viewed) = app.status_groups();
+        assert!(recent.is_empty());
+        assert_eq!(viewed.len(), 4);
     }
 
     #[test]

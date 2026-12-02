@@ -986,30 +986,67 @@ fn reply_bar(
         Stroke::new(1.0, palette.surface_active),
         egui::StrokeKind::Inside,
     );
-    let inner = bar_rect.shrink2(vec2(14.0, 5.0));
+    let id = egui::Id::new("status-reply-field");
     let btn_size = 32.0;
-    let text_rect = Rect::from_min_max(
-        inner.min,
-        pos2((inner.max.x - btn_size - 8.0).max(inner.min.x + 60.0), inner.max.y),
-    );
     let btn_rect = Rect::from_center_size(
-        pos2(inner.max.x - btn_size * 0.5, inner.center().y),
+        pos2(bar_rect.right() - 6.0 - btn_size * 0.5, bar_rect.center().y),
         Vec2::splat(btn_size),
     );
+    let font = theme::regular(14.0);
+    let format = egui::TextFormat::simple(font.clone(), palette.text);
+    let probe = crate::bidi::layout_field(ui, "H", &format, f32::INFINITY);
+    let line_height = probe.size().y;
+    let middle = widgets::cap_middle(&probe).unwrap_or(line_height / 2.0);
+    let top = fastframe_text::snap_to_pixels(
+        bar_rect.center().y - middle,
+        ui.ctx().pixels_per_point(),
+    );
+    let field_left = bar_rect.left() + 16.0;
+    let field_right = (btn_rect.left() - 8.0).max(field_left + 60.0);
+    let field_rect = Rect::from_min_max(
+        pos2(field_left, top),
+        pos2(field_right, top + line_height),
+    );
+    let click_rect = Rect::from_min_max(
+        bar_rect.min,
+        pos2((btn_rect.left() - 4.0).max(bar_rect.left() + 60.0), bar_rect.max.y),
+    );
+    let pill = ui
+        .interact(click_rect, id.with("pill"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::Text);
+    if pill.clicked() {
+        ui.memory_mut(|memory| memory.request_focus(id));
+    }
 
-    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
-    let text_resp = text_ui
-        .centered_and_justified(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut app.status_reply)
-                    .id(egui::Id::new("status-reply-field"))
-                    .frame(Frame::NONE)
-                    .text_color(palette.text)
-                    .hint_text(gettext(locale, "Reply to status...").as_ref())
-                    .desired_width(f32::INFINITY),
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(field_rect)
+            .layout(Layout::left_to_right(Align::Min)),
+    );
+    let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
+        crate::bidi::layout_field(ui, buffer.as_str(), &format, wrap)
+    };
+    let align = if crate::bidi::base_rtl(&app.status_reply) {
+        Align::RIGHT
+    } else {
+        Align::LEFT
+    };
+    let text_resp = text_ui.add(
+        egui::TextEdit::singleline(&mut app.status_reply)
+            .id(id)
+            .font(font.clone())
+            .frame(Frame::NONE)
+            .margin(Margin::ZERO)
+            .text_color(palette.text)
+            .hint_text(
+                egui::RichText::new(gettext(locale, "Reply to status...").as_ref())
+                    .color(palette.dim)
+                    .font(font),
             )
-        })
-        .inner;
+            .desired_width(field_rect.width())
+            .horizontal_align(align)
+            .layouter(&mut layouter),
+    );
 
     let can_send = !app.status_reply.trim().is_empty();
     let send_resp = ui

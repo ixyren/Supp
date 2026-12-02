@@ -174,6 +174,9 @@ pub struct Account {
     pub status_elapsed: f32,
     /// Draft text for replying directly to the active status update.
     pub status_reply: String,
+    /// Status IDs marked viewed during the active viewer session so contacts
+    /// stay in Recent while stepping through them until the viewer closes.
+    pub status_session_viewed: HashSet<String>,
 }
 
 impl Account {
@@ -297,6 +300,7 @@ impl Account {
             status_started: None,
             status_elapsed: 0.0,
             status_reply: String::new(),
+            status_session_viewed: HashSet::new(),
         }
     }
 
