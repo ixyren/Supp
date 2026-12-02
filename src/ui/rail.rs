@@ -64,6 +64,7 @@ pub fn lights_overhang(ctx: &egui::Context) -> f32 {
 pub enum Destination {
     Chats,
     Calls,
+    Statuses,
     Starred,
     Archived,
     Locked,
@@ -77,6 +78,7 @@ impl Destination {
         match self {
             Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
             Self::Calls => app.page == Page::Calls,
+            Self::Statuses => app.page == Page::Statuses,
             Self::Starred => app.page == Page::Chats && app.show_starred,
             Self::Archived => chats && app.show_archived,
             Self::Locked => chats && app.locked_folder_open(),
@@ -119,6 +121,11 @@ impl Destination {
             Self::Calls => {
                 if app.page != Page::Calls {
                     actions.push(Action::Open(Page::Calls));
+                }
+            }
+            Self::Statuses => {
+                if app.page != Page::Statuses {
+                    actions.push(Action::Open(Page::Statuses));
                 }
             }
             Self::Starred => {
@@ -199,7 +206,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
             0.0
         };
         let foot = switch_strip + bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
-        let minimum = 2.0 * CELL
+        let minimum = 3.0 * CELL
             + foot
             + if hidden {
                 CELL + GAP + MIN_AVATARS
@@ -216,7 +223,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 // the content keeps its minimum height and scrolls instead
                 // of leaving the bottom buttons beyond the window.
                 ui.set_height(height);
-                for destination in [Destination::Chats, Destination::Calls] {
+                for destination in [Destination::Chats, Destination::Calls, Destination::Statuses] {
                     destination_button(app, ui, &palette, destination, CELL);
                 }
                 if hidden {
@@ -320,6 +327,18 @@ fn destination_button(
                 super::keys::label("Ctrl+Shift+2")
             ),
         ),
+        Destination::Statuses => {
+            badge = app.unviewed_status_contacts() as u32;
+            (
+                Icon::Status,
+                Stop::Statuses,
+                format!(
+                    "{} ({})",
+                    gettext(app.locale, "Statuses"),
+                    super::keys::label("Ctrl+Shift+3")
+                ),
+            )
+        }
         Destination::Starred => (
             Icon::Star,
             Stop::Starred,

@@ -4803,5 +4803,74 @@ msgstr "Enviarme con audio (para el teléfono)"
 msgid "Sent to your chat with audio — star it on your phone to keep the sound in favorites"
 msgstr "Enviado a tu chat con audio: márcalo como favorito en el teléfono para conservar el sonido"
 
+msgid "Statuses"
+msgstr "Estados"
+
+msgid "Search statuses"
+msgstr "Buscar estados"
+
+msgid "Refresh statuses"
+msgstr "Actualizar estados"
+
+msgid "My status"
+msgstr "Mi estado"
+
+msgid "Recent updates"
+msgstr "Recientes"
+
+msgid "Viewed updates"
+msgstr "Vistos"
+
+msgid "No matching statuses"
+msgstr "Sin estados coincidentes"
+
+msgid "Try a different contact name or number."
+msgstr "Prueba con otro nombre o número de contacto."
+
+msgid "No status updates"
+msgstr "Sin estados recientes"
+
+msgid "Status updates from your contacts appear here for 24 hours."
+msgstr "Los estados de tus contactos aparecerán aquí durante 24 horas."
+
+msgid "Select a contact to view their status updates"
+msgstr "Selecciona un contacto para ver sus estados"
+
+#, rust-format
+msgid "{n} new update"
+msgid_plural "{n} new updates"
+msgstr[0] "{n} estado nuevo"
+msgstr[1] "{n} estados nuevos"
+
+#, rust-format
+msgid "{n} update"
+msgid_plural "{n} updates"
+msgstr[0] "{n} estado"
+msgstr[1] "{n} estados"
+
+#, rust-format
+msgid "Select a contact on the left to view {n} unread status."
+msgid_plural "Select a contact on the left to view {n} unread statuses."
+msgstr[0] "Selecciona un contacto a la izquierda para ver {n} estado sin ver."
+msgstr[1] "Selecciona un contacto a la izquierda para ver {n} estados sin ver."
+
+msgid "Back to statuses"
+msgstr "Volver a los estados"
+
+msgid "Download status"
+msgstr "Descargar estado"
+
+msgid "Voice status"
+msgstr "Estado de voz"
+
+msgid "Previous status"
+msgstr "Estado anterior"
+
+msgid "Next status"
+msgstr "Siguiente estado"
+
+msgid "No profile photo"
+msgstr "Sin foto de perfil"
+
 
 

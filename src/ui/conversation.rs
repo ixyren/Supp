@@ -635,8 +635,33 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     ui.painter()
                         .set(name_pill, glass(&palette, glass_rect, NAME_GLASS_RADIUS));
                 }
+                let avatar_clickable = chat.kind != crate::model::ChatKind::Broadcast;
+                let info_rect = if avatar_clickable && avatar.is_positive() {
+                    Rect::from_min_max(
+                        pos2((avatar.right() + 2.0).min(block.rect.right()), block.rect.top()),
+                        block.rect.max,
+                    )
+                } else {
+                    block.rect
+                };
+                if avatar_clickable && avatar.is_positive() {
+                    let photo_response = ui
+                        .interact(
+                            avatar,
+                            ui.id().with("chat-header-avatar"),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(crate::i18n::gettext(app.locale, "View photo").as_ref());
+                    if photo_response.clicked() {
+                        app.actions.push(Action::ViewProfilePicture {
+                            id: chat.id.clone(),
+                            name: title.clone(),
+                        });
+                    }
+                }
                 let block = ui
-                    .interact(block.rect, ui.id().with("chat-header-info"), Sense::click())
+                    .interact(info_rect, ui.id().with("chat-header-info"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if block.clicked() {
                     app.actions.push(Action::OpenInfo(chat.id.clone()));
@@ -671,6 +696,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             .set(more_glass, glass_button(&palette, more.rect));
                     }
                     let info_label = crate::i18n::gettext(app.locale, "Info");
+                    let view_photo_label = crate::i18n::gettext(app.locale, "View photo");
                     let pin_label = if chat.pinned {
                         crate::i18n::gettext(app.locale, "Unpin")
                     } else {
@@ -695,6 +721,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             voice_call_label.as_ref(),
                             video_call_label.as_ref(),
                             info_label.as_ref(),
+                            view_photo_label.as_ref(),
                             select_messages_label.as_ref(),
                             pin_label.as_ref(),
                             archive_label.as_ref(),
@@ -756,6 +783,19 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 info_label.as_ref(),
                             ) {
                                 app.actions.push(Action::OpenInfo(chat.id.clone()));
+                            }
+                            if avatar_clickable
+                                && widgets::menu_item(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::Eye),
+                                    view_photo_label.as_ref(),
+                                )
+                            {
+                                app.actions.push(Action::ViewProfilePicture {
+                                    id: chat.id.clone(),
+                                    name: title.clone(),
+                                });
                             }
                             if widgets::menu_item(
                                 ui,

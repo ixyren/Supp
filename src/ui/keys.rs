@@ -150,6 +150,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             match take_destination(input) {
                 Some(1) => actions.extend(super::rail::Destination::Chats.actions(app)),
                 Some(2) => actions.extend(super::rail::Destination::Calls.actions(app)),
+                Some(3) => actions.extend(super::rail::Destination::Statuses.actions(app)),
                 _ => {}
             }
         }
@@ -317,7 +318,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             // A narrow window shows the picked call's chat over the history:
             // Escape goes back to it, as the chat's Back does.
             actions.push(Action::CloseChat);
-        } else if app.page == Page::Settings || app.page == Page::Calls {
+        } else if app.page == Page::Statuses && app.status_contact.is_some() {
+            actions.push(Action::CloseStatusViewer);
+        } else if app.page == Page::Settings || app.page == Page::Calls || app.page == Page::Statuses {
             actions.push(Action::Open(Page::Chats));
         } else if search_focused || !app.search.is_empty() {
             if !app.search.is_empty() {
@@ -336,6 +339,26 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     }
     if escape {
         keep_focus_on_escape(app, ctx);
+    }
+    if app.page == Page::Statuses
+        && app.status_contact.is_some()
+        && !editing_text
+        && app.dialog.is_none()
+        && !app.show_update
+        && !menu_open
+    {
+        let none_focused = ctx.memory(|memory| memory.focused().is_none());
+        ctx.input_mut(|input| {
+            if take_plain(input, Key::ArrowLeft) {
+                actions.push(Action::StepStatus(-1));
+            }
+            if take_plain(input, Key::ArrowRight) {
+                actions.push(Action::StepStatus(1));
+            }
+            if none_focused && take_plain(input, Key::Space) {
+                actions.push(Action::ToggleStatusPause);
+            }
+        });
     }
     // Enter sends a recording because the text field is hidden.
     if app.recording.is_some()
@@ -631,6 +654,7 @@ fn take_destination(input: &mut egui::InputState) -> Option<u8> {
             destination = match physical_key.unwrap_or(*key) {
                 Key::Num1 => Some(1),
                 Key::Num2 => Some(2),
+                Key::Num3 => Some(3),
                 _ => None,
             };
             return destination.is_none();

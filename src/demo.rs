@@ -22831,6 +22831,7 @@ mod tests {
                 Stop::Messages,
                 Stop::Chats,
                 Stop::Calls,
+                Stop::Statuses,
                 Stop::Starred,
                 Stop::Archived,
                 Stop::Locked,
@@ -22948,6 +22949,7 @@ mod tests {
                         Stop::Messages,
                         Stop::Chats,
                         Stop::Calls,
+                        Stop::Statuses,
                         Stop::Starred,
                         Stop::Archived,
                         Stop::Locked,
@@ -25844,6 +25846,7 @@ mod rail_tests {
                     let mut expected = vec![
                         Stop::Chats,
                         Stop::Calls,
+                        Stop::Statuses,
                         Stop::Starred,
                         Stop::Archived,
                         Stop::Locked,

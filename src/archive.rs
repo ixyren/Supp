@@ -31,6 +31,7 @@ mod reconcile;
 #[cfg(test)]
 mod reconcile_tests;
 mod stars;
+mod statuses;
 mod stickers;
 pub use polls::PollVote;
 pub use stars::Starred;
@@ -228,6 +229,20 @@ END;
 -- One person can be both a privacy id and a phone number; merging the two
 -- looks receipts up by recipient, and the primary key cannot serve that.
 CREATE INDEX IF NOT EXISTS group_receipts_by_recipient ON group_receipts (recipient);
+CREATE TABLE IF NOT EXISTS statuses (
+    id TEXT PRIMARY KEY,
+    sender TEXT NOT NULL,
+    sender_name TEXT,
+    from_me INTEGER NOT NULL DEFAULT 0,
+    timestamp INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    background_argb INTEGER,
+    thumbnail BLOB,
+    raw BLOB,
+    viewed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS statuses_timestamp ON statuses (timestamp);
+CREATE INDEX IF NOT EXISTS statuses_sender ON statuses (sender, timestamp);
 ";
 
 const CHAT_COLUMNS: &str =

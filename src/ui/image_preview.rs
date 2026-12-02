@@ -236,9 +236,11 @@ fn header(
     let palette = app.palette;
     // The chat's name is the useful title once the viewer browses an album;
     // the file name is all there is for a picture opened on its own.
-    let title = app
-        .chat(chat)
-        .map(|known| app.chat_title(known))
+    let title = preview
+        .profile_name()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| app.chat(chat).map(|known| app.chat_title(known)))
         .unwrap_or_else(|| {
             preview
                 .path()
@@ -296,6 +298,50 @@ fn header(
                 .clicked()
                 {
                     actions.push(Action::OpenFile(path.to_owned()));
+                }
+                if !has_message {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or("jpg");
+                    let name = preview
+                        .profile_name()
+                        .filter(|n| !n.trim().is_empty())
+                        .map(|n| {
+                            let safe: String = n
+                                .chars()
+                                .map(|c| {
+                                    if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            format!("{}.{ext}", safe.trim())
+                        })
+                        .unwrap_or_else(|| {
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("photo.jpg")
+                                .to_owned()
+                        });
+                    if theme::icon_button(
+                        ui,
+                        Icon::Download,
+                        18.0,
+                        palette.secondary,
+                        palette.text,
+                        crate::i18n::gettext(app.locale, "Save as…").as_ref(),
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::SaveAttachmentAs {
+                            path: path.to_owned(),
+                            name,
+                        });
+                    }
                 }
                 let copy_hint = format!(
                     "{} ({})",

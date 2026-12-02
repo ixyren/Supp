@@ -13,7 +13,7 @@ use crate::app::{AttachmentDraft, ComposerMention, Conversation};
 use crate::backend::{Backend, LinkStatus, Waker};
 use crate::model::{
     AccountId, Chat, ChatActivity, ChatFilter, ChatId, Contact, Label, Message, PollDraft,
-    StickerPack,
+    StatusItem, StickerPack,
 };
 use crate::paths::{AccountDirs, AppDirs};
 use crate::settings::AccountSettings;
@@ -153,6 +153,25 @@ pub struct Account {
     pub calls_search: String,
     /// What the new-call list's search field holds.
     pub new_call_search: String,
+    /// Active non-expired WhatsApp statuses (from the last 24 hours).
+    pub statuses: Vec<StatusItem>,
+    pub statuses_loaded: bool,
+    /// Status ids whose media attachment is currently downloading.
+    pub statuses_downloading: HashSet<String>,
+    /// Last media download error per status id.
+    pub statuses_errors: HashMap<String, String>,
+    /// Filter query inside the Statuses list pane.
+    pub status_search: String,
+    /// Currently open contact in the Status story viewer.
+    pub status_contact: Option<ChatId>,
+    /// Index inside the open contact's sorted statuses.
+    pub status_index: usize,
+    /// Whether the status story auto-advance timer is paused.
+    pub status_paused: bool,
+    /// Start instant of the current active interval for auto-advance.
+    pub status_started: Option<Instant>,
+    /// Accumulated elapsed seconds for the current status before pause.
+    pub status_elapsed: f32,
 }
 
 impl Account {
@@ -265,6 +284,16 @@ impl Account {
             new_call: false,
             calls_search: String::new(),
             new_call_search: String::new(),
+            statuses: Vec::new(),
+            statuses_loaded: false,
+            statuses_downloading: HashSet::new(),
+            statuses_errors: HashMap::new(),
+            status_search: String::new(),
+            status_contact: None,
+            status_index: 0,
+            status_paused: false,
+            status_started: None,
+            status_elapsed: 0.0,
         }
     }
 

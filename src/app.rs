@@ -14,8 +14,8 @@ use crate::i18n::Locale;
 use crate::image_preview::PreviewState;
 use crate::model::{
     AccountId, Action, Chat, ChatFilter, ChatId, ChatMedia, Contact, Content, Delivery, Dialog,
-    Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState, Message, Page, PickerTab, Scroll,
-    SidebarDisplayMode, StickerPack, StickerShelf, Toast, ToastKind,
+    Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState, Message, Page, PickerTab,
+    Scroll, SidebarDisplayMode, StatusItem, StickerPack, StickerShelf, Toast, ToastKind,
 };
 use crate::nav::{History, Location};
 use crate::paths::AppDirs;
@@ -51,6 +51,17 @@ const SCROLL_GESTURE_GAP: f64 = 0.15;
 /// WhatsApp's own clients show "Call ended" for. A call the reader hung up or declined here goes at
 /// once instead: they know how it ended.
 const CALL_FAREWELL: Duration = Duration::from_millis(1500);
+
+/// A contact's active WhatsApp Statuses grouped for the Statuses pane.
+#[derive(Clone, Debug)]
+pub struct StatusGroup {
+    pub sender: ChatId,
+    pub name: String,
+    pub from_me: bool,
+    pub items: Vec<StatusItem>,
+    pub unviewed_count: usize,
+    pub latest_timestamp: i64,
+}
 
 /// A video call's picture on the GPU, and the frame it was last filled from.
 pub struct CallTexture {
@@ -720,6 +731,8 @@ pub struct App {
     pauses_media: bool,
     /// Image currently shown in the native preview.
     pub image_preview: Option<PreviewState>,
+    /// Profile photo waiting on a full-resolution avatar fetch before opening the viewer.
+    pub pending_profile_photo: Option<(String, String)>,
     /// The motion photo whose clip plays over it: its chat and message.
     pub motion_playing: Option<(ChatId, String)>,
     /// Sticker currently shown large.
@@ -1742,6 +1755,7 @@ impl App {
             media_hold: None,
             pauses_media: false,
             image_preview: None,
+            pending_profile_photo: None,
             motion_playing: None,
             sticker_view: None,
             viewer_media: Vec::new(),
@@ -2244,6 +2258,7 @@ impl App {
         self.voice_wanted = None;
         self.recording = None;
         self.image_preview = None;
+        self.pending_profile_photo = None;
         self.viewer_media.clear();
         self.viewer_media_chat = None;
         self.viewer_media_state.clear();
@@ -3129,6 +3144,254 @@ impl App {
         matches!(self.page, Page::Chats | Page::Calls)
     }
 
+    /// Contacts' active WhatsApp statuses grouped by sender for the Statuses pane.
+    pub fn active_statuses(&self) -> Vec<&StatusItem> {
+        let now = crate::util::now();
+        let mut active: Vec<&StatusItem> = self
+            .statuses
+            .iter()
+            .filter(|item| !item.is_expired(now))
+            .collect();
+        active.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+        active
+    }
+
+    /// Number of distinct contacts (excluding ourselves) with at least one unviewed active status.
+    pub fn unviewed_status_contacts(&self) -> usize {
+        let mut seen = HashSet::new();
+        for item in self.active_statuses() {
+            if !item.from_me && !item.viewed {
+                seen.insert(item.sender.as_str());
+            }
+        }
+        seen.len()
+    }
+
+    /// Returns active statuses grouped into `(my_status, recent_unviewed, viewed)`.
+    pub fn status_groups(&self) -> (Option<StatusGroup>, Vec<StatusGroup>, Vec<StatusGroup>) {
+        let needle = crate::util::search_key(self.status_search.trim());
+        self.grouped_statuses(&needle)
+    }
+
+    fn all_status_groups(&self) -> Vec<StatusGroup> {
+        let (mine, recent, viewed) = self.grouped_statuses("");
+        let mut all = Vec::new();
+        if let Some(mine) = mine {
+            all.push(mine);
+        }
+        all.extend(recent);
+        all.extend(viewed);
+        all
+    }
+
+    fn grouped_statuses(
+        &self,
+        needle: &str,
+    ) -> (Option<StatusGroup>, Vec<StatusGroup>, Vec<StatusGroup>) {
+        let mut by_sender: HashMap<String, Vec<StatusItem>> = HashMap::new();
+        for item in self.active_statuses() {
+            by_sender
+                .entry(item.sender.clone())
+                .or_default()
+                .push((*item).clone());
+        }
+        let mut mine: Option<StatusGroup> = None;
+        let mut recent = Vec::new();
+        let mut viewed = Vec::new();
+        for (sender, mut items) in by_sender {
+            items.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+            let from_me = items.iter().any(|item| item.from_me)
+                || self.me.as_deref() == Some(sender.as_str());
+            let name = if from_me {
+                self.me_name
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.display_name(&sender))
+            } else {
+                let resolved = self.display_name(&sender);
+                if resolved == sender || resolved.starts_with('+') {
+                    items
+                        .iter()
+                        .rev()
+                        .find_map(|item| item.sender_name.as_deref().filter(|n| !n.is_empty()))
+                        .map(|push| format!("~{push}"))
+                        .unwrap_or(resolved)
+                } else {
+                    resolved
+                }
+            };
+            if !needle.is_empty()
+                && !crate::util::search_key(&name).contains(needle)
+                && !crate::model::phone_of(&sender).is_some_and(|phone| phone.contains(needle))
+            {
+                continue;
+            }
+            let unviewed_count = items.iter().filter(|item| !item.from_me && !item.viewed).count();
+            let latest_timestamp = items.last().map_or(0, |item| item.timestamp);
+            let group = StatusGroup {
+                sender,
+                name,
+                from_me,
+                items,
+                unviewed_count,
+                latest_timestamp,
+            };
+            if from_me {
+                mine = Some(group);
+            } else if unviewed_count > 0 {
+                recent.push(group);
+            } else {
+                viewed.push(group);
+            }
+        }
+        recent.sort_by(|a, b| {
+            b.latest_timestamp
+                .cmp(&a.latest_timestamp)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        viewed.sort_by(|a, b| {
+            b.latest_timestamp
+                .cmp(&a.latest_timestamp)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        (mine, recent, viewed)
+    }
+
+    /// Returns the currently displayed status in the story viewer, if any.
+    pub fn current_status(&self) -> Option<StatusItem> {
+        let sender = self.status_contact.as_deref()?;
+        let items: Vec<&StatusItem> = self
+            .active_statuses()
+            .into_iter()
+            .filter(|item| item.sender == sender)
+            .collect();
+        items.get(self.status_index).copied().cloned()
+    }
+
+    /// Key used inside `app.video` / `app.player` for an active status item.
+    pub(crate) fn status_media_key(id: &str) -> String {
+        format!("status:{id}")
+    }
+
+    pub(crate) fn stop_status_media(&mut self) {
+        if self
+            .video
+            .message()
+            .is_some_and(|msg| msg.starts_with("status:"))
+        {
+            self.video.stop();
+            self.video_chat = None;
+            self.video_wanted = None;
+        }
+        if self
+            .player
+            .current()
+            .is_some_and(|key| key.starts_with("status:"))
+        {
+            self.player.stop();
+        }
+    }
+
+    fn activate_status(&mut self, sender: ChatId, index: usize) {
+        self.stop_status_media();
+        self.player.stop();
+        self.video.stop();
+        self.voice_chat = None;
+        self.voice_clip_chat = None;
+        self.sticker_audio_chat = None;
+        self.voice_wanted = None;
+
+        let mut items: Vec<StatusItem> = self
+            .active_statuses()
+            .into_iter()
+            .filter(|item| item.sender == sender)
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            self.status_contact = None;
+            self.status_index = 0;
+            self.status_paused = false;
+            self.status_started = None;
+            self.status_elapsed = 0.0;
+            return;
+        }
+        let clamped = index.min(items.len() - 1);
+        let target = items.remove(clamped);
+        self.status_contact = Some(sender.clone());
+        self.status_index = clamped;
+        self.status_paused = false;
+        self.status_elapsed = 0.0;
+        self.status_started = Some(Instant::now());
+
+        if !target.viewed {
+            if let Some(known) = self.statuses.iter_mut().find(|item| item.id == target.id) {
+                known.viewed = true;
+            }
+            self.backend.send(Command::MarkStatusViewed {
+                id: target.id.clone(),
+                sender: sender.clone(),
+                receipts: self.account().settings.send_read_receipts,
+            });
+        }
+        if target
+            .media()
+            .is_some_and(|media| media.path.as_ref().is_none_or(|p| !p.is_file()))
+            && !self.statuses_errors.contains_key(&target.id)
+            && self.statuses_downloading.insert(target.id.clone())
+        {
+            self.backend.send(Command::DownloadStatusMedia {
+                id: target.id.clone(),
+            });
+        }
+    }
+
+    fn step_status(&mut self, delta: i8) {
+        let Some(current_sender) = self.status_contact.clone() else {
+            return;
+        };
+        let groups = self.all_status_groups();
+        let Some(group_pos) = groups
+            .iter()
+            .position(|group| group.sender == current_sender)
+        else {
+            self.stop_status_media();
+            self.status_contact = None;
+            return;
+        };
+        let len = groups[group_pos].items.len();
+        if delta > 0 {
+            if self.status_index + 1 < len {
+                self.activate_status(current_sender, self.status_index + 1);
+            } else if group_pos + 1 < groups.len() {
+                let next = &groups[group_pos + 1];
+                let start = next
+                    .items
+                    .iter()
+                    .position(|item| !item.from_me && !item.viewed)
+                    .unwrap_or(0);
+                self.activate_status(next.sender.clone(), start);
+            } else {
+                self.stop_status_media();
+                self.status_contact = None;
+                self.status_index = 0;
+                self.status_started = None;
+                self.status_elapsed = 0.0;
+                self.status_paused = false;
+            }
+        } else if delta < 0 {
+            if self.status_index > 0 {
+                self.activate_status(current_sender, self.status_index - 1);
+            } else if group_pos > 0 {
+                let prev = &groups[group_pos - 1];
+                let last = prev.items.len().saturating_sub(1);
+                self.activate_status(prev.sender.clone(), last);
+            } else {
+                self.activate_status(current_sender, 0);
+            }
+        }
+    }
+
     /// Whether the open chat is the one picked from the Calls tab's history.
     pub fn call_picked(&self) -> bool {
         self.picked_call
@@ -3959,6 +4222,9 @@ impl App {
                             message.content.forget_files_in(&dir);
                         }
                     }
+                    for status in &mut self.statuses {
+                        status.content.forget_files_in(&dir);
+                    }
                     if live {
                         let done = crate::i18n::gettext(self.locale, "Media cache cleared");
                         self.toast(done.into_owned());
@@ -4538,6 +4804,34 @@ impl App {
                 // replaces, which egui would otherwise keep showing.
                 self.stale_images
                     .extend(path.iter().map(|path| crate::util::image_uri(path)));
+                if live
+                    && full
+                    && let Some(full_path) = path.as_ref()
+                    && let Some(preview) = self.image_preview.as_mut()
+                    && preview.profile_id() == Some(id.as_str())
+                {
+                    preview.upgrade_path(full_path.clone());
+                }
+                if live
+                    && self
+                        .pending_profile_photo
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending == &id)
+                {
+                    if path.is_some()
+                        && let Some((pending_id, name)) = self.pending_profile_photo.take()
+                    {
+                        self.actions.push(Action::ViewProfilePicture {
+                            id: pending_id,
+                            name,
+                        });
+                    } else if full {
+                        self.pending_profile_photo = None;
+                        self.toast(
+                            crate::i18n::gettext(self.locale, "No profile photo").into_owned(),
+                        );
+                    }
+                }
                 let previous = if full {
                     self.avatar_full_requests.remove(&id);
                     self.avatars_full.insert(id, path)
@@ -5267,6 +5561,66 @@ impl App {
                 } else {
                     self.timer_saving.remove(&chat);
                 }
+            }
+            Event::Statuses(list) => {
+                self.statuses = list;
+                self.statuses_loaded = true;
+                let active_ids: HashSet<String> =
+                    self.statuses.iter().map(|item| item.id.clone()).collect();
+                self.statuses_downloading
+                    .retain(|id| active_ids.contains(id));
+                self.statuses_errors
+                    .retain(|id, _| active_ids.contains(id));
+                if let Some(contact) = self.status_contact.clone() {
+                    let count = self
+                        .active_statuses()
+                        .into_iter()
+                        .filter(|item| item.sender == contact)
+                        .count();
+                    if count == 0 {
+                        self.stop_status_media();
+                        self.status_contact = None;
+                        self.status_index = 0;
+                    } else if self.status_index >= count {
+                        self.status_index = count - 1;
+                    }
+                }
+            }
+            Event::StatusUpserted(item) => {
+                self.statuses_downloading.remove(&item.id);
+                self.statuses_errors.remove(&item.id);
+                if let Some(existing) = self.statuses.iter_mut().find(|known| known.id == item.id) {
+                    *existing = item;
+                } else {
+                    self.statuses.push(item);
+                }
+            }
+            Event::StatusDeleted(id) => {
+                self.statuses_downloading.remove(&id);
+                self.statuses_errors.remove(&id);
+                let removed_current = self.current_status().is_some_and(|item| item.id == id);
+                self.statuses.retain(|item| item.id != id);
+                if removed_current {
+                    self.stop_status_media();
+                    if let Some(contact) = self.status_contact.clone() {
+                        let count = self
+                            .active_statuses()
+                            .into_iter()
+                            .filter(|item| item.sender == contact)
+                            .count();
+                        if count == 0 {
+                            self.status_contact = None;
+                            self.status_index = 0;
+                        } else {
+                            self.status_index = self.status_index.min(count - 1);
+                            self.activate_status(contact, self.status_index);
+                        }
+                    }
+                }
+            }
+            Event::StatusMediaFailed { id, error } => {
+                self.statuses_downloading.remove(&id);
+                self.statuses_errors.insert(id, error);
             }
             Event::Error(message) => {
                 self.sticker_import_pending = false;
@@ -7803,6 +8157,17 @@ impl App {
                     // starred messages as it replaces the chats.
                     self.show_starred = false;
                 }
+                if page == Page::Statuses {
+                    self.backend.send(Command::LoadStatuses);
+                    self.show_starred = false;
+                    self.player.stop();
+                    self.video.stop();
+                    self.voice_chat = None;
+                    self.voice_clip_chat = None;
+                    self.voice_wanted = None;
+                } else if self.page == Page::Statuses {
+                    self.stop_status_media();
+                }
                 // Typed passwords do not wait in a form nobody sees.
                 if page != Page::Settings && !self.app_lock.checking() {
                     self.app_lock.form = None;
@@ -8325,6 +8690,7 @@ impl App {
                 self.video.stop();
                 self.video.set_expanded(false);
                 self.image_preview = None;
+                self.pending_profile_photo = None;
                 self.viewer_media.clear();
                 self.viewer_media_chat = None;
                 self.viewer_media_state.clear();
@@ -10637,6 +11003,75 @@ impl App {
                     account.mark_settings_dirty();
                 }
             }
+            Action::ViewProfilePicture { id, name } => {
+                let full = self.avatar_full(&id);
+                let thumb = self.avatar(&id);
+                if let Some(path) = full.or(thumb) {
+                    self.pending_profile_photo = None;
+                    let preview = PreviewState::new(Some(path), String::new(), String::new())
+                        .with_profile(id, name);
+                    self.open_viewer(preview, ctx);
+                } else {
+                    self.pending_profile_photo = Some((id, name));
+                }
+            }
+            Action::SelectStatusContact(sender) => {
+                let start = self
+                    .active_statuses()
+                    .into_iter()
+                    .filter(|item| item.sender == sender)
+                    .position(|item| !item.from_me && !item.viewed)
+                    .unwrap_or(0);
+                self.activate_status(sender, start);
+            }
+            Action::SelectStatusIndex(index) => {
+                if let Some(sender) = self.status_contact.clone() {
+                    self.activate_status(sender, index);
+                }
+            }
+            Action::StepStatus(delta) => self.step_status(delta),
+            Action::ToggleStatusPause => {
+                if self.status_paused {
+                    self.status_paused = false;
+                    self.status_started = Some(Instant::now());
+                } else {
+                    if let Some(started) = self.status_started.take() {
+                        self.status_elapsed += started.elapsed().as_secs_f32();
+                    }
+                    self.status_paused = true;
+                }
+            }
+            Action::CloseStatusViewer => {
+                self.stop_status_media();
+                self.status_contact = None;
+                self.status_index = 0;
+                self.status_paused = false;
+                self.status_started = None;
+                self.status_elapsed = 0.0;
+            }
+            Action::DownloadStatusMedia(id) => {
+                self.statuses_errors.remove(&id);
+                if self.statuses_downloading.insert(id.clone()) {
+                    self.backend.send(Command::DownloadStatusMedia { id });
+                }
+            }
+            Action::SaveStatusMedia { id, suggested_name } => {
+                let ready = self.statuses.iter().any(|item| {
+                    item.id == id
+                        && item
+                            .content
+                            .media()
+                            .and_then(|media| media.path.as_ref())
+                            .is_some_and(|path| path.is_file())
+                });
+                if !ready {
+                    self.statuses_errors.remove(&id);
+                    self.statuses_downloading.insert(id.clone());
+                }
+                self.backend
+                    .send(Command::SaveStatusMedia { id, suggested_name });
+            }
+            Action::RefreshStatuses => self.backend.send(Command::LoadStatuses),
         }
     }
 
@@ -11376,7 +11811,9 @@ impl App {
         if self
             .image_preview
             .as_ref()
-            .is_some_and(|preview| self.open_chat.as_deref() != Some(preview.chat()))
+            .is_some_and(|preview| {
+                !preview.chat().is_empty() && self.open_chat.as_deref() != Some(preview.chat())
+            })
         {
             self.image_preview = None;
             self.viewer_media.clear();
@@ -11398,6 +11835,15 @@ impl App {
     /// Plays or pauses a video in its message. A video message, the round
     /// kind, sends its played receipt like a voice message.
     fn play_video(&mut self, message: String, path: PathBuf) {
+        if message.starts_with("status:") {
+            self.player.stop();
+            self.voice_chat = None;
+            self.voice_clip_chat = None;
+            self.voice_wanted = None;
+            self.video_chat = None;
+            self.video.toggle(&message, &path);
+            return;
+        }
         let Some(chat) = self.open_chat.clone() else {
             return;
         };
@@ -11429,11 +11875,15 @@ impl App {
         }
         self.viewer_media.clear();
         self.viewer_media_state.clear();
-        self.viewer_media_chat = Some(preview.chat().to_owned());
-        self.backend.send(Command::LoadChatMedia {
-            chat: preview.chat().to_owned(),
-            around: Some(preview.message().to_owned()),
-        });
+        if preview.chat().is_empty() {
+            self.viewer_media_chat = None;
+        } else {
+            self.viewer_media_chat = Some(preview.chat().to_owned());
+            self.backend.send(Command::LoadChatMedia {
+                chat: preview.chat().to_owned(),
+                around: Some(preview.message().to_owned()),
+            });
+        }
         self.image_preview = Some(preview);
         self.dialog = None;
         self.picker = None;
@@ -11505,6 +11955,15 @@ impl App {
         self.video.stop();
         self.voice_wanted = None;
         self.sticker_audio_chat = None;
+        if message.starts_with("status:") {
+            self.voice_chat = None;
+            self.voice_clip_chat = None;
+            self.player.set_speed(1.0);
+            if let Err(error) = self.player.toggle(&message, &path) {
+                self.toast_error(error);
+            }
+            return;
+        }
         self.voice_chat = self.open_chat.clone();
         self.voice_clip_chat = self.open_chat.clone();
         self.sync_voice_speed();
@@ -11652,6 +12111,12 @@ impl App {
     /// still in carries on. A clip that is not downloaded yet is fetched first
     /// and plays when it lands.
     fn continue_voice(&mut self, finished: &str) {
+        if finished.starts_with("status:") {
+            if self.page == Page::Statuses && !self.status_paused {
+                self.step_status(1);
+            }
+            return;
+        }
         let Some(chat) = self.open_chat.clone() else {
             return;
         };
@@ -28153,5 +28618,125 @@ mod app_lock_tests {
         );
         assert!(app.show_update);
         assert_eq!(app.toasts.last().unwrap().message, "Supp 2.0.9 está disponible");
+    }
+
+    #[test]
+    fn statuses_grouping_viewing_and_stepping_work() {
+        let mut app = app_with(settings(None));
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let now = crate::util::now();
+        app.me = Some("1000@s.whatsapp.net".into());
+        app.me_name = Some("Javier".into());
+        app.contacts.insert(
+            "2000@s.whatsapp.net".into(),
+            Contact {
+                id: "2000@s.whatsapp.net".into(),
+                full_name: Some("Ana".into()),
+                first_name: Some("Ana".into()),
+                push_name: None,
+            },
+        );
+        let statuses = vec![
+            StatusItem {
+                id: "st-me".into(),
+                sender: "1000@s.whatsapp.net".into(),
+                sender_name: None,
+                from_me: true,
+                timestamp: now - 300,
+                content: Content::text("Mi estado"),
+                background_argb: None,
+                thumbnail: None,
+                viewed: true,
+            },
+            StatusItem {
+                id: "st-ana-1".into(),
+                sender: "2000@s.whatsapp.net".into(),
+                sender_name: Some("Ana".into()),
+                from_me: false,
+                timestamp: now - 200,
+                content: Content::text("Hola!"),
+                background_argb: Some(0xFF1E6E4F),
+                thumbnail: None,
+                viewed: false,
+            },
+            StatusItem {
+                id: "st-ana-2".into(),
+                sender: "2000@s.whatsapp.net".into(),
+                sender_name: Some("Ana".into()),
+                from_me: false,
+                timestamp: now - 100,
+                content: Content::text("Segundo"),
+                background_argb: None,
+                thumbnail: None,
+                viewed: false,
+            },
+        ];
+        app.apply_backend_event(Event::Statuses(statuses), true);
+        assert_eq!(app.unviewed_status_contacts(), 1);
+        let (mine, recent, viewed) = app.status_groups();
+        assert_eq!(mine.unwrap().items.len(), 1);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].name, "Ana");
+        assert!(viewed.is_empty());
+
+        app.apply(Action::Open(Page::Statuses), &ctx);
+        assert_eq!(app.page, Page::Statuses);
+        app.apply(Action::SelectStatusContact("2000@s.whatsapp.net".into()), &ctx);
+        assert_eq!(app.status_contact.as_deref(), Some("2000@s.whatsapp.net"));
+        assert_eq!(app.status_index, 0);
+        let cmds: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(cmds.iter().any(|c| matches!(c, Command::MarkStatusViewed { id, .. } if id == "st-ana-1")));
+
+        app.apply(Action::StepStatus(1), &ctx);
+        assert_eq!(app.status_index, 1);
+        assert_eq!(app.unviewed_status_contacts(), 0);
+        let (_mine, recent, viewed) = app.status_groups();
+        assert!(recent.is_empty());
+        assert_eq!(viewed.len(), 1);
+    }
+
+    #[test]
+    fn profile_picture_viewer_opens_and_upgrades_to_full_resolution() {
+        let mut app = app_with(settings(None));
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let thumb = dir.path().join("thumb.jpg");
+        let full = dir.path().join("full.jpg");
+        std::fs::write(&thumb, [0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+        std::fs::write(&full, [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        let jid = "555@s.whatsapp.net";
+        app.avatars.insert(jid.into(), Some(thumb.clone()));
+
+        app.apply(
+            Action::ViewProfilePicture {
+                id: jid.into(),
+                name: "Elena".into(),
+            },
+            &ctx,
+        );
+        let preview = app.image_preview.as_ref().expect("profile preview opens");
+        assert_eq!(preview.profile_name(), Some("Elena"));
+        assert_eq!(preview.path(), Some(thumb.as_path()));
+
+        // Running background frame checks must keep standalone profile preview open.
+        app.open_chat = Some("other@s.whatsapp.net".into());
+        app.background_frame(&ctx);
+        assert!(app.image_preview.is_some());
+
+        // Full-res arrival seamlessly upgrades the open preview path.
+        app.apply_backend_event(
+            Event::Avatar {
+                id: jid.into(),
+                full: true,
+                path: Some(full.clone()),
+            },
+            true,
+        );
+        assert_eq!(
+            app.image_preview.as_ref().and_then(|p| p.path()),
+            Some(full.as_path())
+        );
     }
 }

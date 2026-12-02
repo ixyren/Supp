@@ -968,6 +968,7 @@ fastframe_icons::icons! {
         RotateRight => "rotate-cw",
         Reply => "reply",
         Search => lucide "search",
+        Status => "status",
         Send => "send",
         Settings => lucide "settings",
         Shield => "shield",

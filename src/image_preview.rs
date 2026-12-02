@@ -157,6 +157,10 @@ pub struct PreviewState {
     clip: bool,
     /// A motion photo's clip, playing over its photo, when one is.
     motion: Option<PathBuf>,
+    /// Contact/group JID when viewing a profile picture, for live HD upgrade.
+    profile_id: Option<String>,
+    /// Display title when viewing a profile picture.
+    profile_name: Option<String>,
 }
 
 impl PreviewState {
@@ -175,7 +179,31 @@ impl PreviewState {
             fit_scale: 1.0,
             clip: false,
             motion: None,
+            profile_id: None,
+            profile_name: None,
         }
+    }
+
+    /// Marks this preview as a standalone profile picture that can upgrade to HD.
+    pub fn with_profile(mut self, id: String, name: String) -> Self {
+        self.profile_id = Some(id);
+        self.profile_name = Some(name);
+        self
+    }
+
+    /// Contact/group JID when previewing a profile picture.
+    pub fn profile_id(&self) -> Option<&str> {
+        self.profile_id.as_deref()
+    }
+
+    /// Display name when previewing a profile picture.
+    pub fn profile_name(&self) -> Option<&str> {
+        self.profile_name.as_deref()
+    }
+
+    /// Replaces the previewed image path (e.g. when a full-resolution profile photo arrives).
+    pub fn upgrade_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
     }
 
     /// A viewer opened on a video from its own bubble: a clip, whatever its

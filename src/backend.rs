@@ -1209,6 +1209,29 @@ pub enum Command {
         prepared: Box<crate::updates::Prepared>,
         arguments: Vec<String>,
     },
+    /// Loads all non-expired WhatsApp statuses from the archive.
+    LoadStatuses,
+    /// Marks a status viewed locally and sends a read receipt on status@broadcast if allowed.
+    MarkStatusViewed {
+        id: String,
+        sender: ChatId,
+        receipts: bool,
+    },
+    /// Downloads a status media attachment into local cache.
+    DownloadStatusMedia {
+        id: String,
+    },
+    /// Saves a status media attachment via file dialog (downloading first if needed).
+    SaveStatusMedia {
+        id: String,
+        suggested_name: String,
+    },
+    /// Internal callback after a status attachment download finishes.
+    StatusMediaDownloaded {
+        id: String,
+        path: PathBuf,
+        save_as: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -1654,6 +1677,17 @@ pub enum Event {
     TimerSaving {
         chat: ChatId,
         saving: bool,
+    },
+    /// Active non-expired WhatsApp Statuses loaded from the archive.
+    Statuses(Vec<crate::model::StatusItem>),
+    /// A single status created or updated (e.g. viewed, media downloaded).
+    StatusUpserted(crate::model::StatusItem),
+    /// A status revoked or deleted.
+    StatusDeleted(String),
+    /// A status attachment download failed.
+    StatusMediaFailed {
+        id: String,
+        error: String,
     },
 }
 

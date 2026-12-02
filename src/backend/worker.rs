@@ -61,6 +61,7 @@ mod poll_history;
 mod polls;
 mod prefetch;
 mod star_recovery;
+mod statuses;
 mod sticker_pace;
 mod stickers;
 #[cfg(test)]
@@ -1787,12 +1788,15 @@ impl<T> ForwardQueue<T> {
 }
 
 /// Decoded history chunk waiting to be canonicalized and archived.
+#[derive(Default)]
 struct ParsedHistory {
     chats: Vec<ParsedChat>,
     push_names: Vec<(String, String)>,
     lids: Vec<(String, String)>,
     /// Recent phone stickers included with history sync.
     stickers: Vec<wa::StickerMetadata>,
+    /// Status updates from `HistorySync.status_v3_messages`.
+    statuses: Vec<statuses::ParsedStatus>,
 }
 
 /// A phone-history request waiting for its chunk.
@@ -2044,6 +2048,10 @@ impl Worker {
                     | Event::ChatShared { .. }
                     | Event::ChatSharedChanged(_)
                     | Event::ChatMedia { .. }
+                    | Event::Statuses(_)
+                    | Event::StatusUpserted(_)
+                    | Event::StatusDeleted(_)
+                    | Event::StatusMediaFailed { .. }
             )
         {
             return;
@@ -2307,6 +2315,7 @@ impl Worker {
                     self.polish_chat(chat);
                 }
                 self.prefetch.set_chats(&chats);
+                let plain = mapping.is_none();
                 self.emit(match mapping {
                     Some((from, to)) => Event::BlocklistMapped {
                         from,
@@ -2318,6 +2327,9 @@ impl Worker {
                 });
                 self.emit_labels();
                 self.emit(Event::Drafts(self.archive.drafts().unwrap_or_default()));
+                if plain {
+                    self.emit_statuses();
+                }
             }
             Err(error) => log::warn!("could not list chats: {error}"),
         }
@@ -4872,6 +4884,7 @@ impl Worker {
         self.emit(Event::Chats(Vec::new()));
         self.emit_labels();
         self.emit(Event::Drafts(Vec::new()));
+        self.emit(Event::Statuses(Vec::new()));
         self.privacy_ready = false;
         self.privacy_confirmed = false;
         self.privacy_snapshot = false;
@@ -5227,6 +5240,7 @@ impl Worker {
     fn ingest(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
         self.learn_source(&info.source);
         if info.source.chat.is_status_broadcast() {
+            self.ingest_status(message, info);
             return;
         }
         let Some(chat) = self.message_chat(info) else {
@@ -6477,6 +6491,7 @@ impl Worker {
             let id = self.canonical_str(id);
             self.remember_push_name(&id, name);
         }
+        self.file_history_statuses(parsed.statuses);
         for mut chat in parsed.chats {
             let id = self.canonical_str(&chat.id);
             if id.ends_with("@broadcast") {
@@ -8671,6 +8686,19 @@ impl Worker {
                     let _ = events.send(Event::UpdateCheckResult(result));
                     waker.wake();
                 });
+            }
+            Command::LoadStatuses => self.emit_statuses(),
+            Command::MarkStatusViewed {
+                id,
+                sender,
+                receipts,
+            } => self.mark_status_viewed(id, sender, receipts),
+            Command::DownloadStatusMedia { id } => self.download_or_save_status_media(id, None),
+            Command::SaveStatusMedia { id, suggested_name } => {
+                self.download_or_save_status_media(id, Some(suggested_name))
+            }
+            Command::StatusMediaDownloaded { id, path, save_as } => {
+                self.status_media_downloaded(id, path, save_as)
             }
             Command::GifResults {
                 query,
@@ -15046,11 +15074,16 @@ fn parse_history(compressed: &[u8]) -> Result<ParsedHistory, String> {
         .iter()
         .filter_map(|entry| Some((entry.lid_jid.clone()?, entry.pn_jid.clone()?)))
         .collect();
+    let statuses = statuses::parse_history_statuses(
+        &remainder.status_v3_messages,
+        crate::util::now(),
+    );
     Ok(ParsedHistory {
         chats,
         push_names,
         lids,
         stickers: remainder.recent_stickers,
+        statuses,
     })
 }
 
@@ -17389,6 +17422,7 @@ mod tests {
                     push_names: Vec::new(),
                     lids: Vec::new(),
                     stickers: Vec::new(),
+                    statuses: Vec::new(),
                 },
                 true,
             );
@@ -21937,6 +21971,7 @@ mod receipt_tests {
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                statuses: Vec::new(),
             },
             true,
         );
@@ -21971,6 +22006,7 @@ mod receipt_tests {
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                statuses: Vec::new(),
             },
             false,
         );
@@ -22159,6 +22195,7 @@ mod receipt_tests {
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            statuses: Vec::new(),
         };
         worker.file_history(parsed, false);
 
@@ -23149,6 +23186,7 @@ mod receipt_tests {
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                statuses: Vec::new(),
             },
             false,
         );
@@ -23713,6 +23751,7 @@ mod receipt_tests {
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                statuses: Vec::new(),
             },
             true,
         );
@@ -23781,6 +23820,7 @@ mod receipt_tests {
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                statuses: Vec::new(),
             },
             true,
         );
@@ -23984,6 +24024,7 @@ mod receipt_tests {
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                statuses: Vec::new(),
             },
             false,
         );
@@ -24050,6 +24091,7 @@ mod receipt_tests {
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            statuses: Vec::new(),
         }
     }
 
@@ -24112,6 +24154,7 @@ mod receipt_tests {
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            statuses: Vec::new(),
         };
         worker.apply_history(replay, true);
         let chat = worker.archive.chat(CHANNEL).unwrap().unwrap();
@@ -25966,6 +26009,7 @@ mod receipt_tests {
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                statuses: Vec::new(),
             },
             true,
         );
@@ -27276,6 +27320,7 @@ mod chat_removal_tests {
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            statuses: Vec::new(),
         }
     }
 

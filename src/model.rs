@@ -2124,11 +2124,45 @@ impl Contact {
     }
 }
 
+/// How long a WhatsApp Status update stays active (24 hours).
+pub const STATUS_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// One WhatsApp Status update posted by a contact or by ourselves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatusItem {
+    pub id: String,
+    pub sender: ChatId,
+    pub sender_name: Option<String>,
+    pub from_me: bool,
+    pub timestamp: i64,
+    pub content: Content,
+    #[serde(default)]
+    pub background_argb: Option<u32>,
+    #[serde(default)]
+    pub thumbnail: Option<Vec<u8>>,
+    #[serde(default)]
+    pub viewed: bool,
+}
+
+impl StatusItem {
+    /// Returns attached media metadata if this status carries an image, video, or audio clip.
+    pub fn media(&self) -> Option<&Media> {
+        self.content.media()
+    }
+
+    /// Returns whether this status is older than the 24-hour status lifetime at `now`.
+    pub fn is_expired(&self, now: i64) -> bool {
+        now.saturating_sub(self.timestamp) > STATUS_TTL_SECS
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
     Chats,
     /// Every call of the account, newest first.
     Calls,
+    /// Active contact and self status updates from the last 24 hours.
+    Statuses,
     Settings,
     Wallpaper,
 }
@@ -3586,6 +3620,31 @@ pub enum Action {
     CancelPictureEdit,
     /// Removes all pending attachments.
     ClearPending,
+    /// Opens a contact's or group's profile picture in the in-app lightbox,
+    /// upgrading seamlessly to full resolution when fetched.
+    ViewProfilePicture {
+        id: String,
+        name: String,
+    },
+    /// Selects a contact in the Statuses list and opens their first unviewed status.
+    SelectStatusContact(ChatId),
+    /// Jumps to a specific status index of the currently selected contact.
+    SelectStatusIndex(usize),
+    /// Moves to the next (`1`) or previous (`-1`) status (and adjacent contact).
+    StepStatus(i8),
+    /// Pauses or resumes auto-advance (and media playback) in the Status viewer.
+    ToggleStatusPause,
+    /// Closes the active status story viewer and returns to the status overview.
+    CloseStatusViewer,
+    /// Downloads an uncached status attachment into local cache.
+    DownloadStatusMedia(String),
+    /// Saves a status attachment to a user-chosen destination on disk.
+    SaveStatusMedia {
+        id: String,
+        suggested_name: String,
+    },
+    /// Reloads non-expired statuses from the local archive.
+    RefreshStatuses,
 }
 
 #[cfg(test)]

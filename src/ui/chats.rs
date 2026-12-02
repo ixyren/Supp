@@ -58,10 +58,10 @@ pub fn full_show(app: &mut App, ui: &mut egui::Ui) {
 /// What the list pane holds under its header: the chats, or on the Calls
 /// tab the call history or the new-call list.
 fn body(app: &mut App, ui: &mut egui::Ui) {
-    if app.page == Page::Calls {
-        super::calls::list(app, ui);
-    } else {
-        list(app, ui);
+    match app.page {
+        Page::Calls => super::calls::list(app, ui),
+        Page::Statuses => super::statuses::list(app, ui),
+        _ => list(app, ui),
     }
 }
 
@@ -169,7 +169,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                     let buttons_width = header_buttons_width(ui, &buttons) + room.right;
                     if app.page == Page::Calls && app.new_call {
                         new_call_header(app, ui, 20.0, buttons_width);
-                    } else if app.page != Page::Calls && app.show_starred {
+                    } else if app.page == Page::Chats && app.show_starred {
                         let back_label = crate::i18n::gettext(app.locale, "Back to chats");
                         if theme::icon_button(
                             ui,
@@ -191,7 +191,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                             palette.text,
                             buttons_width,
                         );
-                    } else if app.page != Page::Calls && (app.show_archived || app.locked_folder) {
+                    } else if app.page == Page::Chats && (app.show_archived || app.locked_folder) {
                         let back_label = crate::i18n::gettext(app.locale, "Back to chats");
                         if theme::icon_button(
                             ui,
@@ -250,10 +250,10 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
 
 /// The header's title beside our avatar: the tab the list shows.
 fn tab_title(page: &Page) -> &'static str {
-    if *page == Page::Calls {
-        "Calls"
-    } else {
-        "Chats"
+    match page {
+        Page::Calls => "Calls",
+        Page::Statuses => "Statuses",
+        _ => "Chats",
     }
 }
 
@@ -289,6 +289,25 @@ fn new_call_header(app: &mut App, ui: &mut egui::Ui, title: f32, buttons: f32) {
 fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let width = ui.available_width();
+    if app.page == Page::Statuses {
+        let hint = crate::i18n::gettext(app.locale, "Search statuses");
+        let mut text = app.status_search.clone();
+        let response = widgets::search_field(
+            ui,
+            &palette,
+            egui::Id::new("statuses-search"),
+            &mut text,
+            hint.as_ref(),
+            width,
+        )
+        .tab_stop(Stop::Search);
+        if app.focus_search && ui.is_enabled() {
+            app.focus_search = false;
+            response.request_focus();
+        }
+        app.status_search = text;
+        return;
+    }
     if app.page == Page::Calls {
         let hint = crate::i18n::gettext(app.locale, "Search name or number");
         let (id, mut text) = if app.new_call {
@@ -343,6 +362,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
 enum HeaderButton {
     NewChat,
     NewCall,
+    RefreshStatuses,
     HideList,
 }
 
@@ -374,6 +394,9 @@ fn header_buttons(ctx: &egui::Context, calls: bool) -> Vec<HeaderButton> {
 /// The buttons the list header draws for what it shows: none over the
 /// new-call list or the starred messages, whose Back leads out of them.
 fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
+    if app.page == Page::Statuses {
+        return vec![HeaderButton::RefreshStatuses];
+    }
     let calls = app.page == Page::Calls;
     if (calls && app.new_call) || (!calls && app.show_starred) {
         return Vec::new();
@@ -419,6 +442,21 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 .clicked()
                 {
                     app.actions.push(Action::ShowNewCall(true));
+                }
+            }
+            HeaderButton::RefreshStatuses => {
+                if theme::icon_button(
+                    ui,
+                    Icon::Refresh,
+                    HEADER_ICON,
+                    palette.secondary,
+                    palette.text,
+                    crate::i18n::gettext(app.locale, "Refresh statuses").as_ref(),
+                )
+                .tab_stop(Stop::NewChat)
+                .clicked()
+                {
+                    app.actions.push(Action::RefreshStatuses);
                 }
             }
             HeaderButton::HideList => {
@@ -514,7 +552,7 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
                 let buttons = list_header_buttons(app, ui.ctx());
                 if app.page == Page::Calls && app.new_call {
                     new_call_header(app, ui, 16.0, header_buttons_width(ui, &buttons));
-                } else if app.page != Page::Calls && app.show_starred {
+                } else if app.page == Page::Chats && app.show_starred {
                     let back_label = crate::i18n::gettext(app.locale, "Back to chats");
                     if theme::icon_button(
                         ui,
@@ -536,7 +574,7 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
                         palette.text,
                         header_buttons_width(ui, &buttons),
                     );
-                } else if app.page != Page::Calls && (app.show_archived || app.locked_folder) {
+                } else if app.page == Page::Chats && (app.show_archived || app.locked_folder) {
                     let back_label = crate::i18n::gettext(app.locale, "Back to chats");
                     if theme::icon_button(
                         ui,

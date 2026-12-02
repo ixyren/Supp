@@ -1936,6 +1936,22 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
         {
             app.actions.push(Action::PickProfilePicture);
         }
+        if picture.is_some() {
+            let label = crate::i18n::gettext(app.locale, "View photo");
+            if theme::icon_button(ui, Icon::Eye, 16.0, palette.secondary, palette.text, &label)
+                .clicked()
+            {
+                let shown_name = if name.is_empty() {
+                    phone.clone()
+                } else {
+                    name.clone()
+                };
+                app.actions.push(Action::ViewProfilePicture {
+                    id: me.clone(),
+                    name: shown_name,
+                });
+            }
+        }
         ui.vertical(|ui| {
             ui.set_width((ui.available_width() - 380.0).max(160.0));
             if let Some((draft_name, draft_about)) = &mut draft {
