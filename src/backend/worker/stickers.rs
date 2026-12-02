@@ -249,6 +249,7 @@ fn action_of_metadata(sticker: &wa::StickerMetadata) -> wa::sync_action_value::S
         proto.direct_path = sticker.direct_path.clone();
         proto.file_length = sticker.file_length;
         proto.is_lottie = sticker.is_lottie;
+        proto.image_hash = sticker.image_hash.clone();
         proto.is_avatar_sticker = sticker.is_avatar_sticker;
         proto
     }
@@ -307,8 +308,8 @@ fn archived_hash(sticker: &crate::archive::ArchivedSticker) -> String {
         .as_deref()
         .and_then(|raw| wa::Message::decode_from_slice(raw).ok())
         .and_then(|message| {
-            let base = message.get_base_message();
-            let sticker = base.sticker_message.as_option()?;
+            let base = unwrapped_base(message.get_base_message());
+            let sticker = sticker_of(base)?;
             sticker_hash(
                 sticker.file_sha256.as_deref(),
                 sticker.file_enc_sha256.as_deref(),
@@ -539,6 +540,35 @@ impl Worker {
         });
     }
 
+    /// Ensures a favorite sticker's audio sidecar is preserved next to
+    /// `{hash}.webp` when the sticker came from an audio-sticker message,
+    /// downloading the audio track on demand if only metadata was cached.
+    fn sync_favorite_audio_sidecar(&mut self, hash: &str, hint_path: Option<&Path>) {
+        let saved_dir = self.dirs.saved_sticker_dir();
+        let saved_path = saved_dir.join(format!("{hash}.webp"));
+        if super::super::sticker_store::audio_sidecar(&saved_path).is_some() {
+            return;
+        }
+        let mut lookup = Vec::with_capacity(2);
+        if let Some(hint) = hint_path {
+            lookup.push(hint.to_path_buf());
+        }
+        if lookup.first().is_none_or(|first| *first != saved_path) {
+            lookup.push(saved_path);
+        }
+        let mut map = self.sticker_audio_map(&lookup);
+        let found = lookup.iter().find_map(|path| map.remove(path));
+        match found {
+            Some(crate::model::StickerAudio::Ready(audio_path)) => {
+                super::super::sticker_store::save_audio_sidecar(&saved_dir, hash, &audio_path);
+            }
+            Some(crate::model::StickerAudio::Downloadable { chat, message }) => {
+                self.download_sticker_audio(chat, message);
+            }
+            None => {}
+        }
+    }
+
     /// Makes a sticker a favorite here and on the phone.
     pub(super) fn favorite_sticker(&mut self, path: &Path) {
         let dir = self.dirs.saved_sticker_dir();
@@ -549,12 +579,7 @@ impl Worker {
                 return;
             }
         };
-        if let Some(crate::model::StickerAudio::Ready(audio_path)) = self
-            .sticker_audio_map(std::slice::from_ref(&path.to_path_buf()))
-            .remove(path)
-        {
-            super::super::sticker_store::save_audio_sidecar(&dir, &hash, &audio_path);
-        }
+        self.sync_favorite_audio_sidecar(&hash, Some(path));
         self.favorite_changed_here(hash, true);
     }
 
@@ -668,7 +693,37 @@ impl Worker {
 
     /// CDN references for a sticker we have seen in a chat or on the phone's
     /// recent list, so a favorite need not be uploaded again.
+    ///
+    /// Chat messages are searched first (and messages carrying audio preferred),
+    /// unwrapping `audio_sticker_message` and `lottie_sticker_message` envelopes
+    /// so original server CDN references are preserved on favorite sync.
     fn sticker_references(&self, hash: &str) -> Option<wa::sync_action_value::StickerAction> {
+        if let Ok(raws) = self.archive.sticker_message_raws(REFERENCE_SEARCH) {
+            let mut fallback = None;
+            for raw in raws {
+                let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                    continue;
+                };
+                let base = unwrapped_base(message.get_base_message());
+                let Some(sticker) = sticker_of(base) else {
+                    continue;
+                };
+                let matches =
+                    sticker_hash(sticker.file_sha256.as_deref(), None).as_deref() == Some(hash);
+                if matches && sticker.direct_path.is_some() {
+                    let action = action_of_message(sticker);
+                    if sticker_audio_of(base).is_some() {
+                        return Some(action);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(action);
+                    }
+                }
+            }
+            if let Some(action) = fallback {
+                return Some(action);
+            }
+        }
         if let Ok(phone) = self.archive.phone_stickers()
             && let Some(sticker) = phone.into_iter().find(|sticker| sticker.hash == hash)
             && let Ok(meta) = wa::StickerMetadata::decode_from_slice(&sticker.raw)
@@ -676,17 +731,7 @@ impl Worker {
         {
             return Some(action_of_metadata(&meta));
         }
-        self.archive
-            .sticker_message_raws(REFERENCE_SEARCH)
-            .ok()?
-            .into_iter()
-            .filter_map(|raw| wa::Message::decode_from_slice(&raw).ok())
-            .find_map(|message| {
-                let sticker = message.get_base_message().sticker_message.as_option()?;
-                let matches =
-                    sticker_hash(sticker.file_sha256.as_deref(), None).as_deref() == Some(hash);
-                (matches && sticker.direct_path.is_some()).then(|| action_of_message(sticker))
-            })
+        None
     }
 
     /// Records the phone's copy of a favorite change.
@@ -762,6 +807,7 @@ impl Worker {
         );
         if !favorite {
             let path = self.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
+            super::super::sticker_store::remove_audio_sidecars(&path);
             if std::fs::remove_file(&path).is_ok() {
                 self.emit_stickers();
             }
@@ -839,6 +885,7 @@ impl Worker {
         match super::super::sticker_store::save(&self.dirs.saved_sticker_dir(), &source) {
             Ok(_) => {
                 log::info!("favorite sticker copied from a local copy");
+                self.sync_favorite_audio_sidecar(hash, Some(&source));
                 self.emit_stickers();
                 true
             }
@@ -865,7 +912,7 @@ impl Worker {
             candidates.extend(rows.into_iter().filter_map(|sticker| {
                 let raw = sticker.raw.as_deref()?;
                 let message = wa::Message::decode_from_slice(raw).ok()?;
-                let found = message.get_base_message().sticker_message.as_option()?;
+                let found = sticker_of(unwrapped_base(message.get_base_message()))?;
                 (sticker_hash(found.file_sha256.as_deref(), None).as_deref() == Some(hash))
                     .then_some(sticker.path)
             }));
@@ -955,6 +1002,7 @@ impl Worker {
                     .is_ok_and(|bytes| super::super::sticker_store::content_hash(&bytes) == hash);
                 if matches {
                     log::info!("favorite sticker fetched from the phone");
+                    self.sync_favorite_audio_sidecar(hash, Some(&path));
                 } else {
                     log::warn!("a favorite sticker did not match its hash");
                     let _ = std::fs::remove_file(&path);
@@ -2032,5 +2080,97 @@ mod tests {
             redacted("HTTP 410 for https://mmg.whatsapp.net/v/t62/x?oh=1"),
             "HTTP 410 for <link>"
         );
+    }
+
+    #[test]
+    fn sticker_references_unwraps_audio_sticker_wrapper_and_preserves_image_hash() {
+        use sha2::{Digest, Sha256};
+        let (worker, root, _events, _commands) = sticker_worker();
+        let bytes = sticker_bytes("wrapped-audio-sticker");
+        let digest = Sha256::digest(&bytes).to_vec();
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let chat = "573001112233@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Ana").expect("chat");
+
+        let mut sticker_proto = wa::message::StickerMessage::default();
+        sticker_proto.file_sha256 = Some(digest);
+        sticker_proto.file_enc_sha256 = Some(vec![7; 32]);
+        sticker_proto.media_key = Some(vec![9; 32]);
+        sticker_proto.direct_path = Some("/v/t62.15575-24/wrapped-audio.enc".into());
+        sticker_proto.mimetype = Some("image/webp".into());
+        sticker_proto.width = Some(512);
+        sticker_proto.height = Some(512);
+        let mut inner = wa::Message::default();
+        inner.sticker_message = MessageField::some(sticker_proto);
+        let mut audio_proto = wa::message::AudioMessage::default();
+        audio_proto.mimetype = Some("audio/ogg; codecs=opus".into());
+        audio_proto.file_length = Some(4321);
+        inner.audio_message = MessageField::some(audio_proto);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut raw_msg = wa::Message::default();
+        raw_msg.audio_sticker_message = MessageField::some(wrapper);
+        let raw_bytes = raw_msg.encode_to_vec();
+
+        let webp_path = root.path().join("chat-sticker.webp");
+        std::fs::write(&webp_path, &bytes).expect("writes sticker");
+        let archived = crate::archive::ArchivedSticker {
+            path: webp_path.clone(),
+            raw: Some(raw_bytes.clone()),
+            last_used: 123,
+        };
+        assert_eq!(archived_hash(&archived), hash);
+
+        let mut sticker_media = media(
+            Some(&"image/webp".to_owned()),
+            Some(bytes.len() as u64),
+            Some(512),
+            Some(512),
+        );
+        sticker_media.path = Some(webp_path);
+        let audio_media = media(Some(&"audio/ogg; codecs=opus".to_owned()), Some(4321), None, None);
+        let mut row = crate::archive::tests::message(chat, "st-1", 100, false);
+        row.content = Content::Sticker {
+            media: sticker_media,
+            animated: false,
+            audio: Some(audio_media),
+        };
+        worker
+            .archive
+            .insert_message(&row, Some(&raw_bytes))
+            .expect("archives");
+
+        let refs = worker
+            .sticker_references(&hash)
+            .expect("finds unwrapped references");
+        assert_eq!(
+            refs.direct_path.as_deref(),
+            Some("/v/t62.15575-24/wrapped-audio.enc")
+        );
+
+        let mut meta = wa::StickerMetadata::default();
+        meta.direct_path = Some("/v/t62/meta".into());
+        meta.image_hash = Some("img-hash-1".into());
+        assert_eq!(
+            action_of_metadata(&meta).image_hash.as_deref(),
+            Some("img-hash-1")
+        );
+    }
+
+    #[test]
+    fn unfavoriting_from_phone_also_removes_audio_sidecar() {
+        let (mut worker, _root, _events, _commands) = sticker_worker();
+        let bytes = sticker_bytes("remove-with-audio");
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let dir = worker.dirs.saved_sticker_dir();
+        std::fs::create_dir_all(&dir).expect("creates dir");
+        let webp = dir.join(format!("{hash}.webp"));
+        let audio = dir.join(format!("{hash}.audio.ogg"));
+        std::fs::write(&webp, &bytes).expect("writes webp");
+        std::fs::write(&audio, b"OggS").expect("writes audio");
+
+        worker.favorite_sticker_update(&phone_favorite(&bytes, false, now_millis()));
+        assert!(!webp.exists());
+        assert!(!audio.exists());
     }
 }

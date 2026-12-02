@@ -4797,4 +4797,11 @@ msgstr "{members} ya no es administrador/a"
 msgid "{members} are no longer admins"
 msgstr "{members} ya no son administradores"
 
+msgid "Send to yourself (with audio)"
+msgstr "Enviarme con audio (para el teléfono)"
+
+msgid "Sent to your chat with audio — star it on your phone to keep the sound in favorites"
+msgstr "Enviado a tu chat con audio: márcalo como favorito en el teléfono para conservar el sonido"
+
+
 

@@ -9347,6 +9347,23 @@ impl App {
                     self.refocus_composer(ctx);
                 }
             }
+            Action::SendStickerToSelf(path) => {
+                self.stop_sticker_preview();
+                if let Some(me) = self.me.clone().filter(|me| !me.trim().is_empty()) {
+                    self.backend.send(Command::SendSticker {
+                        chat: me,
+                        path,
+                        quoting: None,
+                    });
+                    self.toast(
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Sent to your chat with audio — star it on your phone to keep the sound in favorites",
+                        )
+                        .into_owned(),
+                    );
+                }
+            }
             Action::PreviewStickerAudio(path) => {
                 let key = Self::sticker_preview_audio_key(&path);
                 if matches!(
@@ -24134,6 +24151,32 @@ mod tests {
                 ..
             }) if chat == "fixture@s.whatsapp.net" && id.id == "quoted-message"
         ));
+    }
+
+    #[test]
+    fn sending_a_sticker_to_self_targets_own_chat_with_toast() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.me = Some("573001112233@s.whatsapp.net".into());
+        app.open_chat = Some("other@s.whatsapp.net".into());
+        app.reply_to = Some("quoted-message".into());
+
+        app.apply(
+            Action::SendStickerToSelf(std::path::PathBuf::from("audio-sticker.webp")),
+            &egui::Context::default(),
+        );
+
+        assert_eq!(app.reply_to.as_deref(), Some("quoted-message"));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SendSticker {
+                chat,
+                quoting: None,
+                ..
+            }) if chat == "573001112233@s.whatsapp.net"
+        ));
+        assert!(!app.toasts.is_empty());
     }
 
     /// Checks that oversized attachment clicks are refused before a download command is queued.

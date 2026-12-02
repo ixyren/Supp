@@ -1213,6 +1213,7 @@ const SHELF_TAB: f32 = 34.0;
 #[derive(Default)]
 struct StickerChoices {
     send: Option<PathBuf>,
+    send_to_self: Option<PathBuf>,
     preview_audio: Option<PathBuf>,
     save: Option<PathBuf>,
     forget: Option<PathBuf>,
@@ -1501,6 +1502,9 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     }
     if let Some(path) = choices.send {
         app.actions.push(Action::SendSticker(path));
+    }
+    if let Some(path) = choices.send_to_self {
+        app.actions.push(Action::SendStickerToSelf(path));
     }
     if let Some(path) = choices.preview_audio {
         app.actions.push(Action::PreviewStickerAudio(path));
@@ -1858,6 +1862,7 @@ fn sticker_grid(
     let unrecent_label = gettext(grid.locale, "Remove from recents");
     let play_audio_label = gettext(grid.locale, "Play sticker audio");
     let mute_audio_label = gettext(grid.locale, "Mute sticker audio");
+    let send_self_label = gettext(grid.locale, "Send to yourself (with audio)");
     let downloading_label = gettext(grid.locale, "Downloading…");
     let columns = 5;
     let gap = 6.0;
@@ -1869,6 +1874,7 @@ fn sticker_grid(
         unrecent_label.as_ref(),
         play_audio_label.as_ref(),
         mute_audio_label.as_ref(),
+        send_self_label.as_ref(),
     ];
     labels.extend(grid.local.iter().map(|pack| pack.name.as_str()));
     let menu_width = widgets::menu_width(ui, &labels, true);
@@ -1945,6 +1951,14 @@ fn sticker_grid(
                             };
                             if widgets::menu_item(ui, palette, Some(icon), label) {
                                 choices.preview_audio = Some(path.clone());
+                            }
+                            if widgets::menu_item(
+                                ui,
+                                palette,
+                                Some(Icon::Smartphone),
+                                send_self_label.as_ref(),
+                            ) {
+                                choices.send_to_self = Some(path.clone());
                             }
                             widgets::menu_separator(ui, palette);
                         }

@@ -3205,6 +3205,8 @@ pub enum Action {
     },
     CloseMentions,
     SendSticker(PathBuf),
+    /// Sends a sticker (preserving any attached audio track) directly to our own chat.
+    SendStickerToSelf(PathBuf),
     /// Plays or pauses the audio track attached to a picker sticker before sending.
     PreviewStickerAudio(PathBuf),
     /// Saves a sticker for the picker.
