@@ -476,6 +476,30 @@ fn sections(app: &App) -> Vec<Section> {
             theme::reveal_focus(&response.response);
         },
     );
+    chats.row(
+        translated(locale, "Sync stickers across devices"),
+        translated(
+            locale,
+            "Unifies favorite stickers and audio stickers between this PC and your phone.",
+        ),
+        move |ui, app| {
+            let connected = app.is_connected();
+            let syncing = app.account().stickers_syncing;
+            let label = crate::i18n::gettext(
+                app.locale,
+                if syncing { "Syncing…" } else { "Sync now" },
+            );
+            let clicked = ui
+                .add_enabled_ui(connected && !syncing, |ui| {
+                    theme::soft_button(ui, &palette, Some(Icon::Refresh), &label, false)
+                })
+                .inner
+                .clicked();
+            if clicked {
+                app.actions.push(Action::SyncStickers);
+            }
+        },
+    );
     chats.account_toggle(
         translated(locale, "Fetch older history"),
         translated(

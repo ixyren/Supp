@@ -1067,6 +1067,7 @@ pub async fn run(
         recent_hashes: HashMap::new(),
         emoji_cache: HashMap::new(),
         favorite_fetches: HashSet::new(),
+        favorite_audio_fetches: HashSet::new(),
         sticker_pace: Default::default(),
         sticker_failed: HashSet::new(),
         sticker_download_failed: HashSet::new(),
@@ -1078,6 +1079,7 @@ pub async fn run(
         favorites_again: false,
         favorites_recovered,
         favorites_recovering: false,
+        stickers_syncing: false,
         first_names_recovered,
         first_names_recovering: false,
         stars_recovered,
@@ -1682,6 +1684,10 @@ struct Worker {
     emoji_cache: HashMap<PathBuf, EmojiStamp>,
     /// Favorite stickers being fetched from the phone's list, by hash.
     favorite_fetches: HashSet<String>,
+    /// Favorite sticker audio sidecars currently being fetched from CDN, by hash.
+    favorite_audio_fetches: HashSet<String>,
+    /// Whether a manual sticker resync across devices is currently running.
+    stickers_syncing: bool,
     /// Favorites waiting for their turn, and the pause the server asked for.
     sticker_pace: sticker_pace::Pace,
     /// Recent stickers whose download failed this session, not asked again.
@@ -4272,6 +4278,7 @@ impl Worker {
                 self.pump_read_sync();
                 self.pump_favorite_chats();
                 self.poll_history.reconnect(Instant::now());
+                self.repair_audio_favorites(false);
                 self.push_favorites();
                 self.fetch_missing_favorites();
                 self.recover_favorites();
@@ -7848,7 +7855,12 @@ impl Worker {
             } => self.favorite_pushed(&hash, updated_at, result),
             Command::FavoritesPushed => self.favorites_pushed(),
             Command::FavoriteFetched { hash, result } => self.favorite_fetched(&hash, result),
+            Command::FavoriteAudioFetched { hash, result } => {
+                self.favorite_audio_fetched(&hash, result);
+            }
             Command::FavoritesRecovered { complete } => self.favorites_recovered(complete),
+            Command::SyncStickers => self.sync_stickers_across_devices(),
+            Command::StickersSynced { complete } => self.stickers_synced(complete),
             Command::FirstNamesRecovered { complete } => self.first_names_recovered(complete),
             Command::StarsRecovered { complete } => self.stars_recovered(complete),
             Command::ImportStickerUrl { url } => {
@@ -21530,6 +21542,7 @@ mod receipt_tests {
             recent_hashes: HashMap::new(),
             emoji_cache: HashMap::new(),
             favorite_fetches: HashSet::new(),
+            favorite_audio_fetches: HashSet::new(),
             sticker_pace: Default::default(),
             sticker_failed: HashSet::new(),
             sticker_download_failed: HashSet::new(),
@@ -21541,6 +21554,7 @@ mod receipt_tests {
             favorites_again: false,
             favorites_recovered: true,
             favorites_recovering: false,
+            stickers_syncing: false,
             first_names_recovered: true,
             first_names_recovering: false,
             stars_recovered: true,

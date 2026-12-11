@@ -3655,6 +3655,8 @@ pub enum Action {
         status_id: String,
         text: String,
     },
+    /// Synchronizes favorite stickers and audio stickers between PC and phone.
+    SyncStickers,
 }
 
 #[cfg(test)]

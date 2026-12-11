@@ -7360,13 +7360,15 @@ mod tests {
         assert_eq!(app.message_cursor.get(&chat), Some(&target));
     }
 
-    /// A new window asks for the focus once, on its first frame (#755).
+    /// A new window asks for the focus once, on its first frame (#755),
+    /// using native Win32 focus instead of winit's `ViewportCommand::Focus`
+    /// on Windows so Alt state is never corrupted.
     #[test]
     fn a_new_window_asks_for_the_focus_once() {
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        let mut asks = || {
+        let asks = |app: &mut App| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx().clone();
                 app.background_frame(&ctx);
@@ -7377,8 +7379,18 @@ mod tests {
                 .commands
                 .contains(&egui::ViewportCommand::Focus)
         };
-        assert!(asks());
-        assert!(!asks());
+        #[cfg(windows)]
+        {
+            assert!(!asks(&mut app));
+            assert!(app.take_wants_focus());
+            assert!(!app.take_wants_focus());
+            assert!(!asks(&mut app));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(asks(&mut app));
+            assert!(!asks(&mut app));
+        }
     }
 
     /// A clip playing on from another chat keeps a bar of controls there.

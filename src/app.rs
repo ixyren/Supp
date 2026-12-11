@@ -989,6 +989,7 @@ pub struct App {
     tray_badge: u32,
     /// A new window asks for the focus with its first frame.
     wants_focus: bool,
+    wants_focus_retries: u8,
     /// When the wheel last switched account.
     account_wheeled: Option<Instant>,
     /// When the panel's light or dark style was last read.
@@ -1899,6 +1900,7 @@ impl App {
             dock: None,
             tray_badge: 0,
             wants_focus: false,
+            wants_focus_retries: 0,
             account_wheeled: None,
             tray_colour_checked: None,
             power: fastframe_power::Power::fixed(Default::default()),
@@ -2978,6 +2980,7 @@ impl App {
         // A window is here, so a hidden start's wait for a panel is over.
         self.tray_wait = None;
         self.wants_focus = true;
+        self.wants_focus_retries = 0;
         // Register transcript copy formatting once per egui context.
         ctx.add_plugin(crate::transcript::CopyAnnotator {
             rows: std::sync::Arc::clone(&self.copy_rows),
@@ -4942,6 +4945,29 @@ impl App {
                     gif.animated = path;
                 }
             }
+            Event::StickersSyncing(syncing) => {
+                self.account_mut().stickers_syncing = syncing;
+            }
+            Event::StickersSynced { complete } => {
+                self.account_mut().stickers_syncing = false;
+                if complete {
+                    self.toast(
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Stickers synchronized across devices",
+                        )
+                        .into_owned(),
+                    );
+                } else {
+                    self.toast_error(
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Could not finish sticker sync; try again while connected",
+                        )
+                        .into_owned(),
+                    );
+                }
+            }
             Event::Stickers {
                 favorites,
                 packs,
@@ -5726,6 +5752,11 @@ impl App {
                     "Only admins can change disappearing messages." => crate::i18n::gettext(
                         self.locale,
                         "Only admins can change disappearing messages.",
+                    )
+                    .into_owned(),
+                    "Connect to WhatsApp to sync stickers" => crate::i18n::gettext(
+                        self.locale,
+                        "Connect to WhatsApp to sync stickers",
                     )
                     .into_owned(),
                     _ => crate::blocking::localize_error(self.locale, message),
@@ -9826,6 +9857,9 @@ impl App {
                     );
                 }
             }
+            Action::SyncStickers => {
+                self.backend.send(Command::SyncStickers);
+            }
             Action::PreviewStickerAudio(path) => {
                 let key = Self::sticker_preview_audio_key(&path);
                 if matches!(
@@ -11049,8 +11083,16 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     // Focus alone leaves a minimized window where it is on
-                    // Windows, so restore it first.
+                    // Windows, so restore it first. On Windows we use our own
+                    // Win32 focus call (without `winit`'s synthetic Alt key
+                    // `SendInput`) so typing at startup/restore does not beep.
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    #[cfg(windows)]
+                    {
+                        self.wants_focus = true;
+                        self.wants_focus_retries = 0;
+                    }
+                    #[cfg(not(windows))]
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
             }
@@ -12618,10 +12660,25 @@ impl App {
         }
     }
 
+    /// Consumes a pending window-focus request for the platform shell.
+    pub fn take_wants_focus(&mut self) -> bool {
+        std::mem::take(&mut self.wants_focus)
+    }
+
+    /// Re-queues a window-focus request for up to a few frames while waiting
+    /// for a newly created window to become visible.
+    pub fn defer_wants_focus(&mut self) {
+        if self.wants_focus_retries < 8 {
+            self.wants_focus_retries += 1;
+            self.wants_focus = true;
+        }
+    }
+
     pub fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         // Some window managers leave a new window behind the last app (#755).
+        #[cfg(not(windows))]
         if std::mem::take(&mut self.wants_focus) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -29032,5 +29089,39 @@ mod app_lock_tests {
             c,
             Command::SendFiles { hd: true, .. }
         )));
+    }
+
+    #[test]
+    fn sticker_sync_and_focus_retry_behave_cleanly() {
+        let mut app = app_with(settings(None));
+        let (backend, mut commands) = Backend::recording();
+        app.account_mut().backend = backend;
+        let ctx = egui::Context::default();
+
+        // Action::SyncStickers dispatches Command::SyncStickers.
+        app.apply(Action::SyncStickers, &ctx);
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|cmd| matches!(cmd, Command::SyncStickers))
+        );
+
+        // Backend events toggle syncing state and surface a toast upon completion.
+        app.apply_backend_event(Event::StickersSyncing(true), true);
+        assert!(app.account().stickers_syncing);
+        app.apply_backend_event(Event::StickersSynced { complete: true }, true);
+        assert!(!app.account().stickers_syncing);
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.kind == ToastKind::Info)
+        );
+
+        // Windows focus retry helper consumes and defers up to a bounded retry count.
+        assert!(!app.take_wants_focus());
+        app.wants_focus = true;
+        assert!(app.take_wants_focus());
+        assert!(!app.wants_focus);
+        app.defer_wants_focus();
+        assert!(app.take_wants_focus());
     }
 }

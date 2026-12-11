@@ -214,49 +214,101 @@ pub(super) struct FavoritePush {
     action: Option<wa::sync_action_value::StickerAction>,
     /// The favorite's file, uploaded when no references are known.
     file: PathBuf,
+    /// Local audio sidecar, uploaded if `action.audio` lacks CDN references.
+    audio_file: Option<PathBuf>,
+}
+
+/// Whether a sticker's embedded audio message carries CDN download references.
+fn audio_fetchable(audio: &wa::message::AudioMessage) -> bool {
+    audio
+        .direct_path
+        .as_deref()
+        .is_some_and(|path| !path.is_empty())
+        || (audio.media_key.is_none() && audio.url.as_deref().is_some_and(|url| !url.is_empty()))
+}
+
+/// File extension matching an audio MIME type for sidecar storage.
+fn audio_ext_for_mime(mime: Option<&str>) -> &'static str {
+    let base = mime
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/aac" => "aac",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        _ => "ogg",
+    }
+}
+
+/// Copies the 10 wire fields shared by WhatsApp's `StickerAudio` submessage so
+/// `StickerAction.audio` and `StickerMetadata.audio` only carry expected keys.
+pub(super) fn sticker_audio_for_sync(
+    audio: &wa::message::AudioMessage,
+) -> wa::message::AudioMessage {
+    let mut out = wa::message::AudioMessage::default();
+    out.url = audio.url.clone();
+    out.mimetype = audio.mimetype.clone();
+    out.file_sha256 = audio.file_sha256.clone();
+    out.file_length = audio.file_length;
+    out.seconds = audio.seconds;
+    out.media_key = audio.media_key.clone();
+    out.file_enc_sha256 = audio.file_enc_sha256.clone();
+    out.direct_path = audio.direct_path.clone();
+    out.media_key_timestamp = audio.media_key_timestamp;
+    out.waveform = audio.waveform.clone();
+    out
 }
 
 /// References from a sticker message, as a favorite action carries them.
 fn action_of_message(
     sticker: &wa::message::StickerMessage,
+    audio: Option<&wa::message::AudioMessage>,
 ) -> wa::sync_action_value::StickerAction {
-    {
-        let mut proto = wa::sync_action_value::StickerAction::default();
-        proto.url = sticker.url.clone();
-        proto.file_enc_sha256 = sticker.file_enc_sha256.clone();
-        proto.media_key = sticker.media_key.clone();
-        proto.mimetype = sticker.mimetype.clone();
-        proto.height = sticker.height;
-        proto.width = sticker.width;
-        proto.direct_path = sticker.direct_path.clone();
-        proto.file_length = sticker.file_length;
-        proto.is_lottie = sticker.is_lottie;
-        proto.is_avatar_sticker = sticker.is_avatar;
-        proto
+    let mut proto = wa::sync_action_value::StickerAction::default();
+    proto.url = sticker.url.clone();
+    proto.file_enc_sha256 = sticker.file_enc_sha256.clone();
+    proto.media_key = sticker.media_key.clone();
+    proto.mimetype = sticker.mimetype.clone();
+    proto.height = sticker.height;
+    proto.width = sticker.width;
+    proto.direct_path = sticker.direct_path.clone();
+    proto.file_length = sticker.file_length;
+    proto.is_lottie = sticker.is_lottie;
+    proto.is_avatar_sticker = sticker.is_avatar;
+    if let Some(audio) = audio.filter(|audio| audio_fetchable(audio)) {
+        proto.audio = MessageField::some(sticker_audio_for_sync(audio));
     }
+    proto
 }
 
 /// References from the phone's recent-sticker list.
 fn action_of_metadata(sticker: &wa::StickerMetadata) -> wa::sync_action_value::StickerAction {
-    {
-        let mut proto = wa::sync_action_value::StickerAction::default();
-        proto.url = sticker.url.clone();
-        proto.file_enc_sha256 = sticker.file_enc_sha256.clone();
-        proto.media_key = sticker.media_key.clone();
-        proto.mimetype = sticker.mimetype.clone();
-        proto.height = sticker.height;
-        proto.width = sticker.width;
-        proto.direct_path = sticker.direct_path.clone();
-        proto.file_length = sticker.file_length;
-        proto.is_lottie = sticker.is_lottie;
-        proto.image_hash = sticker.image_hash.clone();
-        proto.is_avatar_sticker = sticker.is_avatar_sticker;
-        proto
+    let mut proto = wa::sync_action_value::StickerAction::default();
+    proto.url = sticker.url.clone();
+    proto.file_enc_sha256 = sticker.file_enc_sha256.clone();
+    proto.media_key = sticker.media_key.clone();
+    proto.mimetype = sticker.mimetype.clone();
+    proto.height = sticker.height;
+    proto.width = sticker.width;
+    proto.direct_path = sticker.direct_path.clone();
+    proto.file_length = sticker.file_length;
+    proto.is_lottie = sticker.is_lottie;
+    proto.image_hash = sticker.image_hash.clone();
+    proto.is_avatar_sticker = sticker.is_avatar_sticker;
+    if let Some(audio) = sticker.audio.as_option().filter(|audio| audio_fetchable(audio)) {
+        proto.audio = MessageField::some(sticker_audio_for_sync(audio));
     }
+    proto
 }
 
-/// Tells the phone about one favorite change, uploading the sticker first
-/// when the phone could not fetch it otherwise. Returns the references sent.
+/// Tells the phone about one favorite change, uploading the sticker (and any
+/// local audio sidecar) first when the phone could not fetch it otherwise.
+/// Returns the references sent.
 async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, String> {
     let filehash = filehash_of_hash(&push.hash).ok_or("not a sticker hash")?;
     let mut action = push.action.unwrap_or_default();
@@ -272,6 +324,7 @@ async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, S
             .upload(bytes, MediaType::Sticker, UploadOptions::default())
             .await
             .map_err(|error| error.to_string())?;
+        let preserved_audio = action.audio;
         action = {
             let mut proto = wa::sync_action_value::StickerAction::default();
             proto.url = Some(upload.url);
@@ -282,8 +335,31 @@ async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, S
             proto.height = size.map(|(_, height)| height);
             proto.direct_path = Some(upload.direct_path);
             proto.file_length = Some(upload.file_length);
+            proto.audio = preserved_audio;
             proto
         };
+    }
+    if push.favorite
+        && !action.audio.as_option().is_some_and(audio_fetchable)
+        && let Some(audio_path) = push.audio_file
+        && let Ok(audio_bytes) = tokio::fs::read(&audio_path).await
+        && !audio_bytes.is_empty()
+    {
+        let mime = sticker_audio_mime_for_path(&audio_path);
+        let audio_upload = client
+            .upload(audio_bytes, MediaType::Audio, UploadOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut audio_proto = wa::message::AudioMessage::default();
+        audio_proto.url = Some(audio_upload.url);
+        audio_proto.mimetype = Some(mime.to_owned());
+        audio_proto.file_sha256 = Some(audio_upload.file_sha256.to_vec());
+        audio_proto.file_length = Some(audio_upload.file_length);
+        audio_proto.media_key = Some(audio_upload.media_key.to_vec());
+        audio_proto.file_enc_sha256 = Some(audio_upload.file_enc_sha256.to_vec());
+        audio_proto.direct_path = Some(audio_upload.direct_path);
+        audio_proto.media_key_timestamp = Some(audio_upload.media_key_timestamp);
+        action.audio = MessageField::some(audio_proto);
     }
     action.is_favorite = Some(push.favorite);
     let encoded = action.encode_to_vec();
@@ -540,9 +616,34 @@ impl Worker {
         });
     }
 
+    /// Looks up downloadable audio track references for a favorite sticker
+    /// across synced favorite actions, archived chat messages, and phone recents.
+    fn favorite_audio_source(&self, hash: &str) -> Option<wa::message::AudioMessage> {
+        if let Ok(Some(state)) = self.archive.favorite_sticker(hash)
+            && let Some(raw) = state.action.as_deref()
+            && let Ok(action) = wa::sync_action_value::StickerAction::decode_from_slice(raw)
+            && let Some(audio) = action.audio.as_option().filter(|audio| audio_fetchable(audio))
+        {
+            return Some(sticker_audio_for_sync(audio));
+        }
+        if let Some(action) = self.sticker_references(hash)
+            && let Some(audio) = action.audio.as_option().filter(|audio| audio_fetchable(audio))
+        {
+            return Some(sticker_audio_for_sync(audio));
+        }
+        if let Ok(phone) = self.archive.phone_stickers()
+            && let Some(sticker) = phone.into_iter().find(|sticker| sticker.hash == hash)
+            && let Ok(meta) = wa::StickerMetadata::decode_from_slice(&sticker.raw)
+            && let Some(audio) = meta.audio.as_option().filter(|audio| audio_fetchable(audio))
+        {
+            return Some(sticker_audio_for_sync(audio));
+        }
+        None
+    }
+
     /// Ensures a favorite sticker's audio sidecar is preserved next to
-    /// `{hash}.webp` when the sticker came from an audio-sticker message,
-    /// downloading the audio track on demand if only metadata was cached.
+    /// `{hash}.webp` when the sticker carries audio on WhatsApp, copying an
+    /// already-cached track or downloading it directly to the sidecar store.
     fn sync_favorite_audio_sidecar(&mut self, hash: &str, hint_path: Option<&Path>) {
         let saved_dir = self.dirs.saved_sticker_dir();
         let saved_path = saved_dir.join(format!("{hash}.webp"));
@@ -557,15 +658,106 @@ impl Worker {
             lookup.push(saved_path);
         }
         let mut map = self.sticker_audio_map(&lookup);
-        let found = lookup.iter().find_map(|path| map.remove(path));
-        match found {
-            Some(crate::model::StickerAudio::Ready(audio_path)) => {
-                super::super::sticker_store::save_audio_sidecar(&saved_dir, hash, &audio_path);
+        if let Some(crate::model::StickerAudio::Ready(audio_path)) =
+            lookup.iter().find_map(|path| map.remove(path))
+        {
+            if super::super::sticker_store::save_audio_sidecar(&saved_dir, hash, &audio_path)
+                .is_some()
+            {
+                self.emit_stickers();
             }
-            Some(crate::model::StickerAudio::Downloadable { chat, message }) => {
-                self.download_sticker_audio(chat, message);
+            return;
+        }
+        let Some(audio) = self.favorite_audio_source(hash) else {
+            return;
+        };
+        if attachment_is_too_large(audio.file_length) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if !self.favorite_audio_fetches.insert(hash.to_owned()) {
+            return;
+        }
+        let ext = audio_ext_for_mime(audio.mimetype.as_deref());
+        let cache_dir = self.dirs.media_cache_dir();
+        let target = cache_dir.join(format!("fav-audio-{hash}.{ext}"));
+        let commands = self.commands.clone();
+        let hash = hash.to_owned();
+        tokio::spawn(async move {
+            let deadline = attachment_deadline(audio.file_length);
+            let result = with_attachment_deadline(deadline, async {
+                match download_attachment(&client, &audio, &cache_dir, &target, ATTACHMENT_DOWNLOAD_LIMIT)
+                    .await
+                {
+                    Ok(path) => Ok(path),
+                    Err(error) => {
+                        if ["401", "403", "404", "410"]
+                            .iter()
+                            .any(|code| error.contains(code))
+                        {
+                            let _ = client.refresh_media_conn(true).await;
+                            download_attachment(
+                                &client,
+                                &audio,
+                                &cache_dir,
+                                &target,
+                                ATTACHMENT_DOWNLOAD_LIMIT,
+                            )
+                            .await
+                        } else {
+                            Err(error)
+                        }
+                    }
+                }
+            })
+            .await;
+            let _ = commands.send(Command::FavoriteAudioFetched { hash, result });
+        });
+    }
+
+    /// Saves a downloaded audio sidecar for a favorite sticker and schedules
+    /// a push if its synced `StickerAction` did not already include audio.
+    pub(super) fn favorite_audio_fetched(&mut self, hash: &str, result: Result<PathBuf, String>) {
+        self.favorite_audio_fetches.remove(hash);
+        match result {
+            Ok(path) => {
+                let dir = self.dirs.saved_sticker_dir();
+                let saved =
+                    super::super::sticker_store::save_audio_sidecar(&dir, hash, &path).is_some();
+                let _ = std::fs::remove_file(&path);
+                if saved {
+                    log::info!("saved audio sidecar for favorite sticker");
+                    self.emit_stickers();
+                    let needs_push = self
+                        .archive
+                        .favorite_sticker(hash)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|state| {
+                            state.favorite
+                                && !state
+                                    .action
+                                    .as_deref()
+                                    .and_then(|raw| {
+                                        wa::sync_action_value::StickerAction::decode_from_slice(raw)
+                                            .ok()
+                                    })
+                                    .is_some_and(|act| {
+                                        act.audio.as_option().is_some_and(audio_fetchable)
+                                    })
+                        });
+                    if needs_push {
+                        self.repair_audio_favorites(false);
+                        self.push_favorites();
+                    }
+                }
             }
-            None => {}
+            Err(error) => log::warn!(
+                "could not fetch favorite sticker audio: {}",
+                redacted(&error)
+            ),
         }
     }
 
@@ -660,14 +852,27 @@ impl Worker {
         let pushes: Vec<FavoritePush> = waiting
             .into_iter()
             .map(|(hash, state)| {
-                let action = state
+                let mut action = state
                     .action
                     .and_then(|raw| {
                         wa::sync_action_value::StickerAction::decode_from_slice(&raw).ok()
                     })
                     .or_else(|| self.sticker_references(&hash));
+                if let Some(ref mut act) = action
+                    && !act.audio.as_option().is_some_and(audio_fetchable)
+                    && let Some(refs) = self.sticker_references(&hash)
+                    && refs.audio.as_option().is_some_and(audio_fetchable)
+                {
+                    act.audio = refs.audio;
+                }
+                let file = dir.join(format!("{hash}.webp"));
+                let audio_file = state
+                    .favorite
+                    .then(|| super::super::sticker_store::audio_sidecar(&file))
+                    .flatten();
                 FavoritePush {
-                    file: dir.join(format!("{hash}.webp")),
+                    file,
+                    audio_file,
                     hash,
                     favorite: state.favorite,
                     updated_at: state.updated_at,
@@ -711,8 +916,9 @@ impl Worker {
                 let matches =
                     sticker_hash(sticker.file_sha256.as_deref(), None).as_deref() == Some(hash);
                 if matches && sticker.direct_path.is_some() {
-                    let action = action_of_message(sticker);
-                    if sticker_audio_of(base).is_some() {
+                    let audio = sticker_audio_of(base);
+                    let action = action_of_message(sticker, audio);
+                    if audio.is_some() {
                         return Some(action);
                     }
                     if fallback.is_none() {
@@ -816,10 +1022,122 @@ impl Worker {
         // Through the queue: a snapshot of the phone's favorites replays
         // every one of them here at once.
         let saved = self.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
-        if !saved.exists() && !self.copy_local_favorite(&hash) {
+        if saved.exists() {
+            self.sync_favorite_audio_sidecar(&hash, None);
+        } else if !self.copy_local_favorite(&hash) {
             self.sticker_pace.push(hash);
             self.pump_favorite_stickers();
         }
+    }
+
+    /// Scans local saved favorites to pull missing audio sidecars and re-queue
+    /// audio favorites whose synced `StickerAction` omitted `audio` (`field 14`)
+    /// so WhatsApp on the phone receives their audio without re-sending them.
+    pub(super) fn repair_audio_favorites(&mut self, force_repush: bool) -> usize {
+        let dir = self.dirs.saved_sticker_dir();
+        let mut queued = 0usize;
+        for path in super::super::sticker_store::saved(&dir) {
+            let Some(hash) = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            if filehash_of_hash(&hash).is_none() {
+                continue;
+            }
+            if super::super::sticker_store::audio_sidecar(&path).is_none() {
+                self.sync_favorite_audio_sidecar(&hash, Some(&path));
+            }
+            let has_audio = super::super::sticker_store::audio_sidecar(&path).is_some();
+            match self.archive.favorite_sticker(&hash) {
+                Ok(None) if has_audio || force_repush => {
+                    let when = std::fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or_else(now_millis, |age| age.as_millis() as i64);
+                    if self
+                        .archive
+                        .set_favorite_sticker(&hash, true, when, None, false)
+                        .is_ok()
+                    {
+                        queued += 1;
+                    }
+                }
+                Ok(Some(state)) if state.favorite => {
+                    let action = state.action.as_deref().and_then(|raw| {
+                        wa::sync_action_value::StickerAction::decode_from_slice(raw).ok()
+                    });
+                    let missing_audio = has_audio
+                        && !action
+                            .as_ref()
+                            .is_some_and(|act| act.audio.as_option().is_some_and(audio_fetchable));
+                    if missing_audio || force_repush {
+                        if state.pushed || force_repush {
+                            let next_at = now_millis().max(state.updated_at.saturating_add(1));
+                            if self
+                                .archive
+                                .set_favorite_sticker(&hash, true, next_at, None, false)
+                                .is_ok()
+                            {
+                                queued += 1;
+                            }
+                        } else {
+                            queued += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if queued > 0 {
+            log::info!("queued {queued} favorite stickers for audio/cross-device repair sync");
+        }
+        queued
+    }
+
+    /// Manually resyncs app-state favorites with the phone and repairs/pushes
+    /// local audio stickers across devices.
+    pub(super) fn sync_stickers_across_devices(&mut self) {
+        if self.stickers_syncing {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.emit(Event::StickersSyncing(false));
+            self.emit(Event::Error(
+                "Connect to WhatsApp to sync stickers".to_owned(),
+            ));
+            return;
+        };
+        self.stickers_syncing = true;
+        self.emit(Event::StickersSyncing(true));
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            use whatsapp_rust::{AppStateResyncMode, WAPatchName};
+            let complete = match client
+                .resync_app_state(vec![WAPatchName::RegularLow], AppStateResyncMode::Snapshot)
+                .await
+            {
+                Ok(report) => report.synced.contains(&WAPatchName::RegularLow),
+                Err(error) => {
+                    log::warn!("manual sticker resync failed: {error}");
+                    false
+                }
+            };
+            let _ = commands.send(Command::StickersSynced { complete });
+        });
+    }
+
+    /// Finishes a manual cross-device sticker sync after the app-state
+    /// snapshot returns.
+    pub(super) fn stickers_synced(&mut self, complete: bool) {
+        self.stickers_syncing = false;
+        self.repair_audio_favorites(complete);
+        self.push_favorites();
+        self.fetch_missing_favorites();
+        self.emit_stickers();
+        self.emit(Event::StickersSynced { complete });
     }
 
     /// Brings a favorite's file into the favorites folder: from a copy of the
@@ -2172,5 +2490,151 @@ mod tests {
         worker.favorite_sticker_update(&phone_favorite(&bytes, false, now_millis()));
         assert!(!webp.exists());
         assert!(!audio.exists());
+    }
+
+    #[test]
+    fn waproto_sticker_action_and_metadata_roundtrip_audio_fields() {
+        let mut audio = wa::message::AudioMessage::default();
+        audio.url = Some("https://mmg.whatsapp.net/v/t62/audio".into());
+        audio.mimetype = Some("audio/ogg; codecs=opus".into());
+        audio.file_sha256 = Some(vec![1; 32]);
+        audio.file_length = Some(4321);
+        audio.seconds = Some(3);
+        audio.media_key = Some(vec![2; 32]);
+        audio.file_enc_sha256 = Some(vec![3; 32]);
+        audio.direct_path = Some("/v/t62/audio.enc".into());
+        audio.media_key_timestamp = Some(1_700_000_000);
+        audio.waveform = Some(vec![0, 50, 100]);
+        audio.ptt = Some(true);
+
+        let sanitized = sticker_audio_for_sync(&audio);
+        assert_eq!(sanitized.ptt, None);
+        assert_eq!(sanitized.seconds, Some(3));
+        assert_eq!(sanitized.direct_path.as_deref(), Some("/v/t62/audio.enc"));
+
+        let mut action = wa::sync_action_value::StickerAction::default();
+        action.direct_path = Some("/v/t62/sticker.enc".into());
+        action.audio = MessageField::some(sanitized.clone());
+        let decoded_action =
+            wa::sync_action_value::StickerAction::decode_from_slice(&action.encode_to_vec())
+                .expect("decodes StickerAction");
+        let decoded_audio = decoded_action.audio.as_option().expect("audio field 14");
+        assert_eq!(decoded_audio.direct_path.as_deref(), Some("/v/t62/audio.enc"));
+        assert_eq!(decoded_audio.file_length, Some(4321));
+        assert_eq!(decoded_audio.waveform.as_deref(), Some([0u8, 50, 100].as_slice()));
+
+        let mut meta = wa::StickerMetadata::default();
+        meta.direct_path = Some("/v/t62/meta.enc".into());
+        meta.audio = MessageField::some(sanitized);
+        let decoded_meta =
+            wa::StickerMetadata::decode_from_slice(&meta.encode_to_vec()).expect("decodes meta");
+        assert_eq!(
+            decoded_meta
+                .audio
+                .as_option()
+                .and_then(|item| item.direct_path.as_deref()),
+            Some("/v/t62/audio.enc")
+        );
+    }
+
+    #[test]
+    fn action_of_message_and_sticker_references_preserve_audio_track() {
+        let (worker, root, _events, _commands) = sticker_worker();
+        let bytes = sticker_bytes("audio-fav-sync");
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let chat = "573000000001@s.whatsapp.net";
+
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.url = Some("https://mmg.whatsapp.net/v/t62/sticker".into());
+        sticker.direct_path = Some("/v/t62/sticker.enc".into());
+        sticker.media_key = Some(vec![7; 32]);
+        sticker.file_enc_sha256 = Some(vec![8; 32]);
+        sticker.file_sha256 = digest_of_hash(&hash);
+
+        let mut audio = wa::message::AudioMessage::default();
+        audio.url = Some("https://mmg.whatsapp.net/v/t62/audio".into());
+        audio.direct_path = Some("/v/t62/audio.enc".into());
+        audio.media_key = Some(vec![9; 32]);
+        audio.file_enc_sha256 = Some(vec![10; 32]);
+        audio.file_sha256 = Some(vec![11; 32]);
+        audio.mimetype = Some("audio/ogg; codecs=opus".into());
+        audio.file_length = Some(2048);
+
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        let mut inner = wa::Message::default();
+        inner.sticker_message = MessageField::some(sticker);
+        inner.audio_message = MessageField::some(audio);
+        wrapper.message = MessageField::some(inner);
+        let mut raw = wa::Message::default();
+        raw.audio_sticker_message = MessageField::some(wrapper);
+        let raw_bytes = raw.encode_to_vec();
+
+        let webp_path = root.path().join("chat-audio-sticker.webp");
+        std::fs::write(&webp_path, &bytes).expect("writes sticker");
+        let mut row = crate::archive::tests::message(chat, "st-aud-1", 200, false);
+        let mut sticker_media = media(Some(&"image/webp".to_owned()), Some(bytes.len() as u64), None, None);
+        sticker_media.path = Some(webp_path);
+        let audio_media = media(Some(&"audio/ogg; codecs=opus".to_owned()), Some(2048), None, None);
+        row.content = Content::Sticker {
+            media: sticker_media,
+            animated: false,
+            audio: Some(audio_media),
+        };
+        worker
+            .archive
+            .insert_message(&row, Some(&raw_bytes))
+            .expect("archives audio sticker");
+
+        let refs = worker.sticker_references(&hash).expect("finds refs");
+        let ref_audio = refs.audio.as_option().expect("preserves audio in StickerAction");
+        assert_eq!(ref_audio.direct_path.as_deref(), Some("/v/t62/audio.enc"));
+        assert_eq!(ref_audio.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
+    }
+
+    #[test]
+    fn repair_audio_favorites_requeues_only_favorites_missing_audio_metadata() {
+        let (mut worker, _root, _events, _commands) = sticker_worker();
+        let dir = worker.dirs.saved_sticker_dir();
+        std::fs::create_dir_all(&dir).expect("creates dir");
+
+        // Case 1: pushed audio favorite whose stored StickerAction lacks field 14.
+        let bytes_missing = sticker_bytes("missing-audio-meta");
+        let hash_missing = crate::backend::sticker_store::content_hash(&bytes_missing);
+        std::fs::write(dir.join(format!("{hash_missing}.webp")), &bytes_missing).unwrap();
+        std::fs::write(dir.join(format!("{hash_missing}.audio.ogg")), b"OggS").unwrap();
+        let mut old_action = wa::sync_action_value::StickerAction::default();
+        old_action.direct_path = Some("/v/t62/old.enc".into());
+        old_action.is_favorite = Some(true);
+        worker
+            .archive
+            .set_favorite_sticker(&hash_missing, true, 1_000, Some(&old_action.encode_to_vec()), true)
+            .unwrap();
+
+        // Case 2: pushed audio favorite whose StickerAction already carries audio field 14.
+        let bytes_ok = sticker_bytes("has-audio-meta");
+        let hash_ok = crate::backend::sticker_store::content_hash(&bytes_ok);
+        std::fs::write(dir.join(format!("{hash_ok}.webp")), &bytes_ok).unwrap();
+        std::fs::write(dir.join(format!("{hash_ok}.audio.ogg")), b"OggS").unwrap();
+        let mut good_action = wa::sync_action_value::StickerAction::default();
+        good_action.direct_path = Some("/v/t62/good.enc".into());
+        good_action.is_favorite = Some(true);
+        let mut good_audio = wa::message::AudioMessage::default();
+        good_audio.direct_path = Some("/v/t62/good-audio.enc".into());
+        good_action.audio = MessageField::some(good_audio);
+        worker
+            .archive
+            .set_favorite_sticker(&hash_ok, true, 1_000, Some(&good_action.encode_to_vec()), true)
+            .unwrap();
+
+        let queued = worker.repair_audio_favorites(false);
+        assert_eq!(queued, 1);
+
+        let repaired = worker.archive.favorite_sticker(&hash_missing).unwrap().unwrap();
+        assert!(!repaired.pushed, "missing audio favorite must be marked unpushed");
+        assert!(repaired.updated_at > 1_000, "timestamp must advance");
+
+        let untouched = worker.archive.favorite_sticker(&hash_ok).unwrap().unwrap();
+        assert!(untouched.pushed, "already-complete audio favorite stays pushed");
+        assert_eq!(untouched.updated_at, 1_000);
     }
 }

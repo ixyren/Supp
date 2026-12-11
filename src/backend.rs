@@ -612,6 +612,17 @@ pub enum Command {
         hash: String,
         result: Result<PathBuf, String>,
     },
+    /// Internal: a favorite sticker's audio track finished downloading.
+    FavoriteAudioFetched {
+        hash: String,
+        result: Result<PathBuf, String>,
+    },
+    /// Pulls phone favorites, repairs silent audio stickers, and pushes changes.
+    SyncStickers,
+    /// Internal: manual sticker sync snapshot finished.
+    StickersSynced {
+        complete: bool,
+    },
     /// Takes a sticker out of Recent here and on the phone.
     RemoveRecentSticker {
         path: PathBuf,
@@ -1483,6 +1494,10 @@ pub enum Event {
         emojis: std::collections::HashMap<PathBuf, Vec<String>>,
         audio: std::collections::HashMap<PathBuf, crate::model::StickerAudio>,
     },
+    /// Whether a manual cross-device sticker sync is currently running.
+    StickersSyncing(bool),
+    /// Manual cross-device sticker sync completed.
+    StickersSynced { complete: bool },
     Media {
         card: Option<usize>,
         chat: ChatId,

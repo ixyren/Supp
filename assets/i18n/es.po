@@ -4901,3 +4901,24 @@ msgstr "Cambiar a calidad estándar (SD)"
 
 msgid "Switch to HD quality"
 msgstr "Cambiar a calidad HD"
+
+msgid "Sync stickers across devices"
+msgstr "Sincronizar stickers entre dispositivos"
+
+msgid "Unifies favorite stickers and audio stickers between this PC and your phone."
+msgstr "Unifica los stickers favoritos y con audio entre esta PC y tu teléfono."
+
+msgid "Sync now"
+msgstr "Sincronizar ahora"
+
+msgid "Syncing…"
+msgstr "Sincronizando…"
+
+msgid "Connect to WhatsApp to sync stickers"
+msgstr "Conéctate a WhatsApp para sincronizar stickers"
+
+msgid "Stickers synchronized across devices"
+msgstr "Stickers sincronizados entre dispositivos"
+
+msgid "Could not finish sticker sync; try again while connected"
+msgstr "No se pudo completar la sincronización de stickers; inténtalo conectado"
