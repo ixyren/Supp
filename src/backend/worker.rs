@@ -1068,6 +1068,8 @@ pub async fn run(
         emoji_cache: HashMap::new(),
         favorite_fetches: HashSet::new(),
         favorite_audio_fetches: HashSet::new(),
+        audio_repush: HashSet::new(),
+        audio_replace_echoes: HashMap::new(),
         sticker_pace: Default::default(),
         sticker_failed: HashSet::new(),
         sticker_download_failed: HashSet::new(),
@@ -1080,6 +1082,10 @@ pub async fn run(
         favorites_recovered,
         favorites_recovering: false,
         stickers_syncing: false,
+        manual_sync_pending: false,
+        push_batch_ok: 0,
+        push_batch_failed: 0,
+        push_batch_audio: 0,
         first_names_recovered,
         first_names_recovering: false,
         stars_recovered,
@@ -1686,8 +1692,20 @@ struct Worker {
     favorite_fetches: HashSet<String>,
     /// Favorite sticker audio sidecars currently being fetched from CDN, by hash.
     favorite_audio_fetches: HashSet<String>,
+    /// Favorite sticker hashes queued for full media re-upload and phone
+    /// unfavorite->refavorite replacement so silent phone copies gain audio.
+    audio_repush: HashSet<String>,
+    /// Unfavorite timestamps (`updated_at - 1`) sent during our own replacement
+    /// cycle so delayed self-echoes do not delete local favorites.
+    audio_replace_echoes: HashMap<String, i64>,
     /// Whether a manual sticker resync across devices is currently running.
     stickers_syncing: bool,
+    /// Keeps the manual sync spinner active until `favorites_pushed()` finishes.
+    manual_sync_pending: bool,
+    /// Counters for the active favorite-sticker push batch.
+    push_batch_ok: usize,
+    push_batch_failed: usize,
+    push_batch_audio: usize,
     /// Favorites waiting for their turn, and the pause the server asked for.
     sticker_pace: sticker_pace::Pace,
     /// Recent stickers whose download failed this session, not asked again.
@@ -14574,6 +14592,21 @@ fn sticker_audio_mime_for_path(path: &Path) -> &'static str {
     }
 }
 
+/// Computes duration in whole seconds (minimum 1) and a 64-bar waveform for
+/// an Ogg/Opus sticker audio track so WhatsApp's `StickerAudio` validation
+/// accepts it on send and favorite sync.
+pub(super) fn sticker_audio_metrics(bytes: &[u8]) -> (u32, Option<Vec<u8>>) {
+    match crate::voice::decode(bytes) {
+        Ok(samples) if !samples.is_empty() => {
+            let seconds = ((samples.len() as f32 / crate::voice::RATE as f32).round() as u32)
+                .max(1);
+            let waveform = Some(crate::voice::waveform(&samples));
+            (seconds, waveform)
+        }
+        _ => (1, None),
+    }
+}
+
 /// Uploads a WebP sticker (and optional audio track) and builds its message
 /// without a library builder.
 async fn prepare_sticker(
@@ -14598,6 +14631,12 @@ async fn prepare_sticker(
         .await
         .map_err(|error| error.to_string())?;
     let uploaded_audio = if let Some((audio_bytes, audio_mime)) = audio {
+        let (seconds, waveform) = tokio::task::spawn_blocking({
+            let audio_bytes = audio_bytes.clone();
+            move || sticker_audio_metrics(&audio_bytes)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         let audio_upload = client
             .upload(
                 audio_bytes.clone(),
@@ -14614,6 +14653,8 @@ async fn prepare_sticker(
         audio_proto.file_sha256 = Some(audio_upload.file_sha256.to_vec());
         audio_proto.file_length = Some(audio_upload.file_length);
         audio_proto.mimetype = Some(audio_mime.clone());
+        audio_proto.seconds = Some(seconds);
+        audio_proto.waveform = waveform;
         audio_proto.media_key_timestamp = Some(audio_upload.media_key_timestamp);
         audio_proto.ptt = Some(false);
         let track = media(Some(audio_mime), Some(audio_bytes.len() as u64), None, None);
@@ -21543,6 +21584,8 @@ mod receipt_tests {
             emoji_cache: HashMap::new(),
             favorite_fetches: HashSet::new(),
             favorite_audio_fetches: HashSet::new(),
+            audio_repush: HashSet::new(),
+            audio_replace_echoes: HashMap::new(),
             sticker_pace: Default::default(),
             sticker_failed: HashSet::new(),
             sticker_download_failed: HashSet::new(),
@@ -21555,6 +21598,10 @@ mod receipt_tests {
             favorites_recovered: true,
             favorites_recovering: false,
             stickers_syncing: false,
+            manual_sync_pending: false,
+            push_batch_ok: 0,
+            push_batch_failed: 0,
+            push_batch_audio: 0,
             first_names_recovered: true,
             first_names_recovering: false,
             stars_recovered: true,

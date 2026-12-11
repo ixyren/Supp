@@ -214,8 +214,13 @@ pub(super) struct FavoritePush {
     action: Option<wa::sync_action_value::StickerAction>,
     /// The favorite's file, uploaded when no references are known.
     file: PathBuf,
-    /// Local audio sidecar, uploaded if `action.audio` lacks CDN references.
+    /// Local audio sidecar, uploaded if `action.audio` lacks complete metadata.
     audio_file: Option<PathBuf>,
+    /// Re-upload both `.webp` and audio fresh instead of reusing old CDN paths.
+    reupload_media: bool,
+    /// Send `isFavorite=false` (`updated_at - 1`) before `isFavorite=true`
+    /// (`updated_at`) so phones replace an existing silent favorite cleanly.
+    replace_on_phone: bool,
 }
 
 /// Whether a sticker's embedded audio message carries CDN download references.
@@ -225,6 +230,27 @@ fn audio_fetchable(audio: &wa::message::AudioMessage) -> bool {
         .as_deref()
         .is_some_and(|path| !path.is_empty())
         || (audio.media_key.is_none() && audio.url.as_deref().is_some_and(|url| !url.is_empty()))
+}
+
+/// Whether an embedded audio submessage satisfies WhatsApp's `StickerAudio`
+/// completeness check (`isCompleteStickerAudio`), including keys, lengths,
+/// and playback duration.
+fn audio_complete(audio: &wa::message::AudioMessage) -> bool {
+    audio_fetchable(audio)
+        && audio.seconds.is_some_and(|seconds| seconds > 0)
+        && audio
+            .media_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty())
+        && audio
+            .file_sha256
+            .as_deref()
+            .is_some_and(|digest| !digest.is_empty())
+        && audio
+            .file_enc_sha256
+            .as_deref()
+            .is_some_and(|digest| !digest.is_empty())
+        && audio.file_length.is_some_and(|length| length > 0)
 }
 
 /// File extension matching an audio MIME type for sidecar storage.
@@ -307,12 +333,13 @@ fn action_of_metadata(sticker: &wa::StickerMetadata) -> wa::sync_action_value::S
 }
 
 /// Tells the phone about one favorite change, uploading the sticker (and any
-/// local audio sidecar) first when the phone could not fetch it otherwise.
-/// Returns the references sent.
+/// local audio sidecar) first when the phone could not fetch it otherwise or
+/// when an audio sticker repair requests fresh CDN media. Returns the
+/// references sent.
 async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, String> {
     let filehash = filehash_of_hash(&push.hash).ok_or("not a sticker hash")?;
     let mut action = push.action.unwrap_or_default();
-    if push.favorite && action.direct_path.is_none() {
+    if push.favorite && (push.reupload_media || action.direct_path.is_none()) {
         let bytes = tokio::fs::read(&push.file)
             .await
             .map_err(|error| error.to_string())?;
@@ -324,7 +351,14 @@ async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, S
             .upload(bytes, MediaType::Sticker, UploadOptions::default())
             .await
             .map_err(|error| error.to_string())?;
-        let preserved_audio = action.audio;
+        let preserved_lottie = action.is_lottie;
+        let preserved_image_hash = action.image_hash;
+        let preserved_avatar = action.is_avatar_sticker;
+        let preserved_audio = if push.reupload_media {
+            MessageField::none()
+        } else {
+            action.audio
+        };
         action = {
             let mut proto = wa::sync_action_value::StickerAction::default();
             proto.url = Some(upload.url);
@@ -335,16 +369,25 @@ async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, S
             proto.height = size.map(|(_, height)| height);
             proto.direct_path = Some(upload.direct_path);
             proto.file_length = Some(upload.file_length);
+            proto.is_lottie = preserved_lottie;
+            proto.image_hash = preserved_image_hash;
+            proto.is_avatar_sticker = preserved_avatar;
             proto.audio = preserved_audio;
             proto
         };
     }
     if push.favorite
-        && !action.audio.as_option().is_some_and(audio_fetchable)
+        && (push.reupload_media || !action.audio.as_option().is_some_and(audio_complete))
         && let Some(audio_path) = push.audio_file
         && let Ok(audio_bytes) = tokio::fs::read(&audio_path).await
         && !audio_bytes.is_empty()
     {
+        let (seconds, waveform) = tokio::task::spawn_blocking({
+            let audio_bytes = audio_bytes.clone();
+            move || super::sticker_audio_metrics(&audio_bytes)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         let mime = sticker_audio_mime_for_path(&audio_path);
         let audio_upload = client
             .upload(audio_bytes, MediaType::Audio, UploadOptions::default())
@@ -355,11 +398,30 @@ async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, S
         audio_proto.mimetype = Some(mime.to_owned());
         audio_proto.file_sha256 = Some(audio_upload.file_sha256.to_vec());
         audio_proto.file_length = Some(audio_upload.file_length);
+        audio_proto.seconds = Some(seconds);
         audio_proto.media_key = Some(audio_upload.media_key.to_vec());
         audio_proto.file_enc_sha256 = Some(audio_upload.file_enc_sha256.to_vec());
         audio_proto.direct_path = Some(audio_upload.direct_path);
         audio_proto.media_key_timestamp = Some(audio_upload.media_key_timestamp);
+        audio_proto.waveform = waveform;
         action.audio = MessageField::some(audio_proto);
+    }
+    if push.favorite && push.replace_on_phone {
+        let mut unfav_action = wa::sync_action_value::StickerAction::default();
+        unfav_action.is_favorite = Some(false);
+        let unfav_value = {
+            let mut proto = wa::SyncActionValue::default();
+            proto.sticker_action = MessageField::some(unfav_action);
+            proto.timestamp = Some(push.updated_at.saturating_sub(1));
+            proto
+        };
+        if let Err(error) = client
+            .send_app_state_action(&schemas::FAVORITE_STICKER, &[&filehash], &unfav_value)
+            .await
+        {
+            log::warn!("unfavorite step before audio sticker replacement failed: {error}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     }
     action.is_favorite = Some(push.favorite);
     let encoded = action.encode_to_vec();
@@ -859,9 +921,9 @@ impl Worker {
                     })
                     .or_else(|| self.sticker_references(&hash));
                 if let Some(ref mut act) = action
-                    && !act.audio.as_option().is_some_and(audio_fetchable)
+                    && !act.audio.as_option().is_some_and(audio_complete)
                     && let Some(refs) = self.sticker_references(&hash)
-                    && refs.audio.as_option().is_some_and(audio_fetchable)
+                    && refs.audio.as_option().is_some_and(audio_complete)
                 {
                     act.audio = refs.audio;
                 }
@@ -870,6 +932,12 @@ impl Worker {
                     .favorite
                     .then(|| super::super::sticker_store::audio_sidecar(&file))
                     .flatten();
+                let has_audio = state.favorite && audio_file.is_some();
+                let needs_audio_repair = has_audio
+                    && (self.audio_repush.contains(&hash)
+                        || !action
+                            .as_ref()
+                            .is_some_and(|act| act.audio.as_option().is_some_and(audio_complete)));
                 FavoritePush {
                     file,
                     audio_file,
@@ -877,9 +945,20 @@ impl Worker {
                     favorite: state.favorite,
                     updated_at: state.updated_at,
                     action,
+                    reupload_media: needs_audio_repair,
+                    replace_on_phone: needs_audio_repair,
                 }
             })
             .collect();
+        for push in &pushes {
+            if push.favorite && push.replace_on_phone {
+                self.audio_replace_echoes
+                    .insert(push.hash.clone(), push.updated_at.saturating_sub(1));
+            }
+        }
+        self.push_batch_ok = 0;
+        self.push_batch_failed = 0;
+        self.push_batch_audio = 0;
         self.favorites_pushing = true;
         let commands = self.commands.clone();
         tokio::spawn(async move {
@@ -949,20 +1028,47 @@ impl Worker {
     ) {
         match result {
             Ok(action) => {
+                self.audio_repush.remove(hash);
+                self.push_batch_ok += 1;
+                if wa::sync_action_value::StickerAction::decode_from_slice(&action)
+                    .ok()
+                    .is_some_and(|act| act.audio.as_option().is_some_and(audio_complete))
+                {
+                    self.push_batch_audio += 1;
+                }
                 let _ = self
                     .archive
                     .favorite_sticker_pushed(hash, updated_at, Some(&action));
             }
             // Left unpushed, so the next connection tries again.
-            Err(error) => log::warn!("could not sync a favorite sticker: {error}"),
+            Err(error) => {
+                self.push_batch_failed += 1;
+                log::warn!("could not sync a favorite sticker: {error}");
+            }
         }
     }
 
-    /// The push task finished; start another if changes arrived meanwhile.
+    /// The push task finished; start another if changes arrived meanwhile, or
+    /// finish any pending manual cross-device sync.
     pub(super) fn favorites_pushed(&mut self) {
         self.favorites_pushing = false;
+        log::info!(
+            "favorite sticker sync batch finished: ok={}, with_audio={}, failed={}",
+            self.push_batch_ok,
+            self.push_batch_audio,
+            self.push_batch_failed
+        );
         if std::mem::take(&mut self.favorites_again) {
             self.push_favorites();
+            if self.favorites_pushing {
+                return;
+            }
+        }
+        if std::mem::take(&mut self.manual_sync_pending) {
+            self.stickers_syncing = false;
+            self.emit(Event::StickersSynced {
+                complete: self.push_batch_failed == 0,
+            });
         }
     }
 
@@ -991,6 +1097,16 @@ impl Worker {
         };
         // Syncd timestamps are milliseconds; a missing one reads as the epoch.
         let stamped = update.timestamp.timestamp_millis();
+        if !favorite
+            && self
+                .audio_replace_echoes
+                .get(&hash)
+                .is_some_and(|&echo_ts| stamped == echo_ts)
+        {
+            self.audio_replace_echoes.remove(&hash);
+            log::info!("ignored self-echo from audio sticker replacement on the {source}");
+            return;
+        }
         if let Ok(Some(known)) = self.archive.favorite_sticker(&hash)
             && !known.pushed
             && known.updated_at > stamped
@@ -1062,6 +1178,9 @@ impl Worker {
                         .set_favorite_sticker(&hash, true, when, None, false)
                         .is_ok()
                     {
+                        if has_audio {
+                            self.audio_repush.insert(hash);
+                        }
                         queued += 1;
                     }
                 }
@@ -1072,15 +1191,18 @@ impl Worker {
                     let missing_audio = has_audio
                         && !action
                             .as_ref()
-                            .is_some_and(|act| act.audio.as_option().is_some_and(audio_fetchable));
+                            .is_some_and(|act| act.audio.as_option().is_some_and(audio_complete));
                     if missing_audio || force_repush {
-                        if state.pushed || force_repush {
-                            let next_at = now_millis().max(state.updated_at.saturating_add(1));
+                        if state.pushed || force_repush || missing_audio {
+                            let next_at = now_millis().max(state.updated_at.saturating_add(2));
                             if self
                                 .archive
                                 .set_favorite_sticker(&hash, true, next_at, None, false)
                                 .is_ok()
                             {
+                                if has_audio {
+                                    self.audio_repush.insert(hash);
+                                }
                                 queued += 1;
                             }
                         } else {
@@ -1130,14 +1252,21 @@ impl Worker {
     }
 
     /// Finishes a manual cross-device sticker sync after the app-state
-    /// snapshot returns.
+    /// snapshot returns, waiting for queued favorite uploads before reporting
+    /// completion.
     pub(super) fn stickers_synced(&mut self, complete: bool) {
-        self.stickers_syncing = false;
         self.repair_audio_favorites(complete);
         self.push_favorites();
         self.fetch_missing_favorites();
         self.emit_stickers();
-        self.emit(Event::StickersSynced { complete });
+        if complete && self.favorites_pushing {
+            self.manual_sync_pending = true;
+            self.stickers_syncing = true;
+        } else {
+            self.stickers_syncing = false;
+            self.manual_sync_pending = false;
+            self.emit(Event::StickersSynced { complete });
+        }
     }
 
     /// Brings a favorite's file into the favorites folder: from a copy of the
@@ -2610,7 +2739,7 @@ mod tests {
             .set_favorite_sticker(&hash_missing, true, 1_000, Some(&old_action.encode_to_vec()), true)
             .unwrap();
 
-        // Case 2: pushed audio favorite whose StickerAction already carries audio field 14.
+        // Case 2: pushed audio favorite whose StickerAction already carries complete audio field 14.
         let bytes_ok = sticker_bytes("has-audio-meta");
         let hash_ok = crate::backend::sticker_store::content_hash(&bytes_ok);
         std::fs::write(dir.join(format!("{hash_ok}.webp")), &bytes_ok).unwrap();
@@ -2620,21 +2749,101 @@ mod tests {
         good_action.is_favorite = Some(true);
         let mut good_audio = wa::message::AudioMessage::default();
         good_audio.direct_path = Some("/v/t62/good-audio.enc".into());
+        good_audio.seconds = Some(2);
+        good_audio.media_key = Some(vec![1; 32]);
+        good_audio.file_sha256 = Some(vec![2; 32]);
+        good_audio.file_enc_sha256 = Some(vec![3; 32]);
+        good_audio.file_length = Some(1024);
         good_action.audio = MessageField::some(good_audio);
         worker
             .archive
             .set_favorite_sticker(&hash_ok, true, 1_000, Some(&good_action.encode_to_vec()), true)
             .unwrap();
 
+        // Case 3: pushed audio favorite whose StickerAction omitted `seconds` (like v2.1.6).
+        let bytes_incomplete = sticker_bytes("incomplete-audio-meta");
+        let hash_incomplete = crate::backend::sticker_store::content_hash(&bytes_incomplete);
+        std::fs::write(dir.join(format!("{hash_incomplete}.webp")), &bytes_incomplete).unwrap();
+        std::fs::write(dir.join(format!("{hash_incomplete}.audio.ogg")), b"OggS").unwrap();
+        let mut incomplete_action = wa::sync_action_value::StickerAction::default();
+        incomplete_action.direct_path = Some("/v/t62/inc.enc".into());
+        incomplete_action.is_favorite = Some(true);
+        let mut incomplete_audio = wa::message::AudioMessage::default();
+        incomplete_audio.direct_path = Some("/v/t62/inc-audio.enc".into());
+        incomplete_audio.media_key = Some(vec![4; 32]);
+        incomplete_audio.file_sha256 = Some(vec![5; 32]);
+        incomplete_audio.file_enc_sha256 = Some(vec![6; 32]);
+        incomplete_audio.file_length = Some(512);
+        incomplete_action.audio = MessageField::some(incomplete_audio);
+        worker
+            .archive
+            .set_favorite_sticker(
+                &hash_incomplete,
+                true,
+                1_000,
+                Some(&incomplete_action.encode_to_vec()),
+                true,
+            )
+            .unwrap();
+
         let queued = worker.repair_audio_favorites(false);
-        assert_eq!(queued, 1);
+        assert_eq!(queued, 2);
 
         let repaired = worker.archive.favorite_sticker(&hash_missing).unwrap().unwrap();
         assert!(!repaired.pushed, "missing audio favorite must be marked unpushed");
-        assert!(repaired.updated_at > 1_000, "timestamp must advance");
+        assert!(repaired.updated_at >= 1_002, "timestamp must advance by >= 2");
+        assert!(worker.audio_repush.contains(&hash_missing));
+
+        let repaired_inc = worker
+            .archive
+            .favorite_sticker(&hash_incomplete)
+            .unwrap()
+            .unwrap();
+        assert!(!repaired_inc.pushed, "incomplete audio favorite must be re-queued");
+        assert!(repaired_inc.updated_at >= 1_002);
+        assert!(worker.audio_repush.contains(&hash_incomplete));
 
         let untouched = worker.archive.favorite_sticker(&hash_ok).unwrap().unwrap();
         assert!(untouched.pushed, "already-complete audio favorite stays pushed");
         assert_eq!(untouched.updated_at, 1_000);
+        assert!(!worker.audio_repush.contains(&hash_ok));
+    }
+
+    #[test]
+    fn sticker_audio_metrics_computes_duration_and_waveform() {
+        let samples = vec![0.25f32; crate::voice::RATE as usize * 2];
+        let ogg = crate::voice::encode(&samples).expect("encodes opus");
+        let (seconds, waveform) = super::sticker_audio_metrics(&ogg);
+        assert_eq!(seconds, 2);
+        let bars = waveform.expect("waveform");
+        assert_eq!(bars.len(), crate::voice::BARS);
+
+        let (fallback_secs, fallback_wave) = super::sticker_audio_metrics(b"not-ogg");
+        assert_eq!(fallback_secs, 1);
+        assert_eq!(fallback_wave, None);
+    }
+
+    #[test]
+    fn audio_replace_echo_is_ignored_while_real_unfavorite_removes() {
+        let (mut worker, _root, _events, _commands) = sticker_worker();
+        let bytes = sticker_bytes("replace-echo");
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let dir = worker.dirs.saved_sticker_dir();
+        std::fs::create_dir_all(&dir).expect("creates dir");
+        let webp = dir.join(format!("{hash}.webp"));
+        let audio = dir.join(format!("{hash}.audio.ogg"));
+        std::fs::write(&webp, &bytes).expect("writes webp");
+        std::fs::write(&audio, b"OggS").expect("writes audio");
+
+        let echo_ts = now_millis();
+        worker.audio_replace_echoes.insert(hash.clone(), echo_ts);
+        worker.favorite_sticker_update(&phone_favorite(&bytes, false, echo_ts));
+        assert!(webp.exists(), "self-echo must not delete webp");
+        assert!(audio.exists(), "self-echo must not delete audio");
+        assert!(!worker.audio_replace_echoes.contains_key(&hash));
+
+        worker.favorite_sticker_update(&phone_favorite(&bytes, false, echo_ts + 50));
+        assert!(!webp.exists(), "real unfavorite deletes webp");
+        assert!(!audio.exists(), "real unfavorite deletes audio");
     }
 }
